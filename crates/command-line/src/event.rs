@@ -1,4 +1,4 @@
-use std::time::Duration;
+use std::time::{Duration, Instant};
 
 use clap::Subcommand;
 use serde_json::{Value, json};
@@ -27,7 +27,8 @@ pub enum EventVerb {
         /// Ends after the first event, or the first few that come together.
         #[arg(long)]
         once: bool,
-        /// With --once: ends only when nothing more came for this long.
+        /// With --once: ends only when nothing more came for this long, at the latest after a
+        /// minute.
         #[arg(long, value_name = "SECONDS", requires = "once", default_value_t = 0,
               value_parser = clap::value_parser!(u64).range(0..=50))]
         quiet: u64,
@@ -37,6 +38,8 @@ pub enum EventVerb {
 /// How often a broken connection is tried again, and how long after.
 const RETRIES: usize = 3;
 const RETRY_PAUSE: Duration = Duration::from_millis(300);
+/// `--quiet` ends by then also when somebody goes on writing.
+const LONGEST_TALK: Duration = Duration::from_secs(60);
 
 pub async fn event(verb: EventVerb, format: Format, printer: &mut Printer) -> Result<(), Failure> {
     let EventVerb::Watch {
@@ -74,19 +77,19 @@ async fn watch(
     format: Format,
     printer: &mut Printer,
 ) -> Result<(), Failure> {
-    let mut came = false;
+    let mut first_came: Option<Instant> = None;
     loop {
-        let timeout = match (since.is_null(), came) {
+        let timeout = match first_came {
             // The first answer comes at once and says from where on.
-            (true, _) => Some(0),
-            (false, true) => Some(quiet),
-            (false, false) => None,
+            _ if since.is_null() => Some(0),
+            Some(_) if once => Some(quiet),
+            _ => None,
         };
         let mut asked = filter.clone();
         asked["since"] = since;
         asked["timeout_seconds"] = json!(timeout);
         let mut tries = 0;
-        let mut answer = loop {
+        let answer = loop {
             match client.ask("event", "wait", &asked).await {
                 // Broken off while it waited. Asking again loses nothing and tells whether the app
                 // is closed, which can take it a moment.
@@ -94,7 +97,16 @@ async fn watch(
                     tries += 1;
                     tokio::time::sleep(RETRY_PAUSE).await;
                 }
-                answer => break answer?,
+                answer => break answer,
+            }
+        };
+        let mut answer = match answer {
+            Ok(answer) => answer,
+            Err(mut failure) => {
+                // What came before the failure counts, and the cursor tells where to go on.
+                failure.next_cursor = asked["since"].as_str().map(str::to_owned);
+                printer.end_early(failure.next_cursor.clone())?;
+                return Err(failure);
             }
         };
         since = answer["since"].take();
@@ -104,8 +116,11 @@ async fn watch(
         };
         let nothing = items.is_empty();
         printer.items(items, line)?;
-        came |= !nothing;
-        if once && came && (nothing || quiet == 0) {
+        if !nothing && first_came.is_none() {
+            first_came = Some(Instant::now());
+        }
+        let talked = first_came.map(|first| first.elapsed());
+        if once && talked.is_some_and(|talked| nothing || quiet == 0 || talked >= LONGEST_TALK) {
             if format == Format::Json {
                 printer.end(since.as_str().map(str::to_owned))?;
             }
@@ -225,10 +240,42 @@ mod tests {
     }
 
     #[tokio::test]
+    async fn what_came_before_the_app_closed_is_not_lost() {
+        let (client, app) = app(vec![answer(1, "b")]);
+        let mut printer = Printer::new(Format::Json);
+        let ended = watch(
+            &client,
+            &json!({}),
+            json!("a"),
+            true,
+            7,
+            Format::Json,
+            &mut printer,
+        );
+        let ended = ended.await.unwrap_err();
+        app.join().unwrap();
+        assert_eq!(ended.code, "app_closed");
+        assert_eq!(ended.next_cursor.as_deref(), Some("b"));
+        // They were printed, not held back.
+        assert!(printer.is_empty());
+    }
+
+    #[tokio::test]
     async fn a_broken_connection_is_asked_again_and_a_closed_app_ends_the_watch() {
         let (client, app) = app(vec![None, None, answer(1, "b")]);
         let ended = run(&client, json!("a"), false, 0).await.unwrap_err();
         assert_eq!(ended.code, "app_closed");
         assert_eq!(sent(&app.join().unwrap(), "since"), ["a", "a", "a"]);
+    }
+
+    #[tokio::test]
+    async fn a_watch_without_an_end_waits_also_after_an_event() {
+        let (client, app) = app(vec![answer(1, "b"), answer(0, "c"), answer(1, "d")]);
+        run(&client, json!("a"), false, 0).await.unwrap_err();
+        let asked = app.join().unwrap();
+        assert_eq!(
+            sent(&asked, "timeout_seconds"),
+            [Value::Null, Value::Null, Value::Null]
+        );
     }
 }

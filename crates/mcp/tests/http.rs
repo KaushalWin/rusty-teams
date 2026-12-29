@@ -580,6 +580,7 @@ impl TeamsSource for FakeSource {
                 }
                 if id == "19:user_other@unq.gbl.spaces"
                     || id == "19:selected_uncached@unq.gbl.spaces"
+                    || id.starts_with("19:many_")
                 {
                     let chat = ChatRecord {
                         id: id.clone(),
@@ -876,6 +877,25 @@ impl Harness {
     }
 
     async fn start_limited(
+        write: bool,
+        calendar: bool,
+        calendar_details: bool,
+        transcripts: bool,
+        calendar_limit: Option<chrono::Duration>,
+    ) -> Harness {
+        let harness = Harness::start_before_the_first_sync(
+            write,
+            calendar,
+            calendar_details,
+            transcripts,
+            calendar_limit,
+        );
+        let harness = harness.await;
+        harness.hub.chat_list_was_read();
+        harness
+    }
+
+    async fn start_before_the_first_sync(
         write: bool,
         calendar: bool,
         calendar_details: bool,
@@ -4402,6 +4422,87 @@ async fn the_command_sees_only_allowed_conversations() {
         let (status, answer) = command(&harness, path, asked).await;
         assert_eq!(status, 404, "{path}: {answer}");
         assert_eq!(answer["error"]["code"], "not_found", "{path}");
+    }
+}
+
+fn chat_with_news(id: &str) -> ChatRecord {
+    ChatRecord {
+        id: id.to_owned(),
+        kind: "oneOnOne".to_owned(),
+        last_message_at: Some(Utc::now()),
+        ..ChatRecord::default()
+    }
+}
+
+fn all_chats() -> AgentPolicy {
+    AgentPolicy {
+        enabled: true,
+        chats: Access::All,
+        ..AgentPolicy::default()
+    }
+}
+
+#[tokio::test]
+async fn a_list_loads_the_newer_messages_of_all_chats_or_says_that_some_are_missing() {
+    let harness = Harness::start(false).await;
+    harness.hub.set_policy(all_chats());
+    let chats: Vec<_> = (0..12)
+        .map(|number| chat_with_news(&format!("19:many_{number}@thread.v2")))
+        .collect();
+    harness.store.upsert_chats(&chats).unwrap();
+    let asked = json!({"since": Utc::now() - chrono::Duration::hours(1), "limit": 50});
+
+    // The tool loads some at a time and says that there are more.
+    let client = harness.client().await;
+    let first = json_of(&call(&client, "recent_messages", asked.clone()).await.1);
+    assert_eq!(first["messages"].as_array().unwrap().len(), 10);
+    assert_eq!(first["incomplete"], true);
+    let second = json_of(&call(&client, "recent_messages", asked.clone()).await.1);
+    assert_eq!(second["messages"].as_array().unwrap().len(), 12);
+    assert!(second["incomplete"].is_null());
+
+    // The command goes on by itself.
+    let chats: Vec<_> = (12..36)
+        .map(|number| chat_with_news(&format!("19:many_{number}@thread.v2")))
+        .collect();
+    harness.store.upsert_chats(&chats).unwrap();
+    let (_, list) = command(&harness, "message/list", asked.clone()).await;
+    assert_eq!(list["items"].as_array().unwrap().len(), 36);
+    assert!(list["incomplete"].is_null());
+
+    let unreachable = chat_with_news(UNREACHABLE_CHAT);
+    harness.store.upsert_chats(&[unreachable]).unwrap();
+    let (_, list) = command(&harness, "message/list", asked.clone()).await;
+    assert_eq!(list["items"].as_array().unwrap().len(), 36);
+    assert_eq!(list["incomplete"], true);
+    let mut asked = asked;
+    asked["conversation"] = json!(UNREACHABLE_CHAT);
+    let (status, _) = command(&harness, "message/list", asked.clone()).await;
+    assert_ne!(status, 200);
+    asked["conversation"] = json!("19:many_3@thread.v2");
+    let (_, list) = command(&harness, "message/list", asked).await;
+    assert_eq!(list["items"].as_array().unwrap().len(), 1);
+    assert!(list["incomplete"].is_null());
+}
+
+#[tokio::test]
+async fn a_list_right_after_the_start_waits_for_what_was_written_meanwhile() {
+    let harness = Harness::start_before_the_first_sync(false, false, false, false, None).await;
+    harness.hub.set_policy(all_chats());
+    let since = Utc::now() - chrono::Duration::hours(1);
+    let all = command(&harness, "message/list", json!({"since": since}));
+    let one = json!({"since": since, "conversation": "19:many_1@thread.v2"});
+    let one = command(&harness, "message/list", one);
+    let sync = async {
+        tokio::time::sleep(Duration::from_millis(300)).await;
+        let chat = chat_with_news("19:many_1@thread.v2");
+        harness.store.upsert_chats(&[chat]).unwrap();
+        harness.hub.chat_list_was_read();
+    };
+    let ((_, all), (_, one), ()) = tokio::join!(all, one, sync);
+    for list in [all, one] {
+        assert_eq!(list["items"].as_array().unwrap().len(), 1, "{list}");
+        assert!(list["incomplete"].is_null());
     }
 }
 
