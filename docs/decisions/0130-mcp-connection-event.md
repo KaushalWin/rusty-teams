@@ -4,19 +4,21 @@ date: 2026-12-29
 superseded-by:
 ---
 
-# ADR 0130: An agent can ask to hear when live updates stop
+# ADR 0130: Agents hear of a lost connection and get the messages they missed
 
 ## Context
 
-While the live connection to Teams is down, `wait_for_event` returns nothing, just as in a quiet chat. An agent cannot tell the two apart.
+While the live connection to Teams is down, `wait_for_event` returns nothing, just as in a quiet chat. After the connect the app reads the chat list again, but not the messages: a message written during the drop gives no event until something else happens in that chat.
 
 ## Decision
 
-- `connection_changed` with `state` `lost` or `restored`, only when `include` (or `--type`) names it, like the events of ADR 0129.
-- It follows the live state the app shows in its banner, for the home org. The first connect after the start is no event, and neither is a try to connect again.
-- It names no conversation, so `event watch --conversation` lets it through. It needs only that MCP is on.
+- After a drop, and after Teams says that it dropped updates, the next read of the chat list is followed by a read of the allowed chats whose last message is newer than the stored ones, and of the 20 allowed channels used last. Their messages come as normal `new_message` events. There is no timer: the app reads the chat list after a reconnect anyway.
+- `connection_changed` tells `lost`, `restored` and `messages_missed`, only when `include` (or `--type`) names it, like the events of ADR 0129. `restored` comes after the messages were read. The first connect after the start is no event; a first connect that fails is `lost`.
+- It follows the live state of the home org that the app shows in its banner. It names no conversation, so `event watch --conversation` lets it through.
 
 ## Consequences
 
-- An agent reads the conversations it follows once after `restored`, instead of on a timer.
-- A short drop gives a pair of events.
+- An agent does not need to read its conversations on a timer to be sure.
+- An agent that starts to wait during a drop hears only `restored`.
+- An edit or deletion during the drop is reported only when its chat is read again, which a new message or opening the chat causes.
+- Posts in other channels than those 20 stay unreported until something happens there.

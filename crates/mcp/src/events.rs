@@ -139,7 +139,7 @@ const EVENT_TYPES: &[EventType] = &[
     EventType {
         name: "teams.connection_changed",
         title: "Connection changed",
-        description: "Live updates from Teams stopped (lost) or work again (restored).",
+        description: "Live updates from Teams stopped (lost), work again (restored) or some were dropped (messages_missed).",
         kind: "connection_changed",
         conversation_filter: false,
         payload_schema: connection_payload,
@@ -336,7 +336,7 @@ fn late_message_payload() -> Value {
 fn connection_payload() -> Value {
     json!({
         "type": "object",
-        "properties": {"state": {"type": "string", "enum": ["lost", "restored"]}},
+        "properties": {"state": {"type": "string", "enum": ["lost", "restored", "messages_missed"]}},
         "required": ["state"]
     })
 }
@@ -826,8 +826,7 @@ mod tests {
             poll_result_for(&hub, &params, Utc::now(), &[]).unwrap().0
         };
         let start = poll(None);
-        hub.live_connection(true);
-        hub.live_connection(false);
+        hub.connection_changed(crate::LiveConnection::Lost);
         let polled = poll(Some(&start["cursor"]));
         assert_eq!(polled["events"][0]["data"], json!({"state": "lost"}));
     }

@@ -723,7 +723,10 @@ pub enum ExtraEvent {
 #[serde(rename_all = "snake_case")]
 pub enum LiveConnection {
     Lost,
+    /// It works again and the messages written meanwhile were read.
     Restored,
+    /// Teams dropped updates while the connection stayed up.
+    MessagesMissed,
 }
 
 #[derive(Debug, Clone, PartialEq, Eq, Serialize)]
@@ -804,7 +807,6 @@ pub enum EventKind {
         sent_at: DateTime<Utc>,
         preview: String,
     },
-    /// Live updates from Teams stopped or work again.
     ConnectionChanged {
         state: LiveConnection,
     },
@@ -1135,8 +1137,6 @@ pub enum UiEvent {
 
 #[derive(Default)]
 struct HubState {
-    /// None until the first connect.
-    live: Option<bool>,
     store: Option<Arc<Store>>,
     policy: AgentPolicy,
     pending: HashMap<String, Proposal>,
@@ -2530,22 +2530,8 @@ impl AgentHub {
         self.lock().captions.remove(conversation_id);
     }
 
-    /// Whether live updates from Teams arrive. The first connect after the start is no news.
-    pub fn live_connection(&self, up: bool) {
-        let mut state = self.lock();
-        let kind = match (state.live, up) {
-            (Some(true), false) => LiveConnection::Lost,
-            (Some(false), true) => LiveConnection::Restored,
-            (None, true) => {
-                state.live = Some(true);
-                return;
-            }
-            _ => return,
-        };
-        state.live = Some(up);
-        push_event(&mut state, EventKind::ConnectionChanged { state: kind });
-        drop(state);
-        self.wake.notify_waiters();
+    pub fn connection_changed(&self, state: LiveConnection) {
+        self.push(EventKind::ConnectionChanged { state });
     }
 
     pub fn user_typing(&self, conversation_id: &str) {
@@ -5245,19 +5231,14 @@ mod tests {
     }
 
     #[tokio::test]
-    async fn only_a_change_of_the_connection_is_reported() {
+    async fn the_connection_is_told_only_when_asked_for_and_with_mcp_on() {
         let (hub, _events, _store) = hub_with(open_policy());
         let short = Duration::from_millis(30);
         let include = [ExtraEvent::ConnectionChanged];
-        for up in [false, true, true, false, false, true] {
-            hub.live_connection(up);
-        }
+        hub.connection_changed(LiveConnection::Lost);
         let (events, _) = hub.wait_events_including(Some(0), short, &include).await;
-        let states: Vec<_> = events
-            .iter()
-            .map(|event| serde_json::to_value(event).unwrap()["state"].clone())
-            .collect();
-        assert_eq!(states, ["lost", "restored"]);
+        assert_eq!(events.len(), 1);
+        assert_eq!(serde_json::to_value(&events[0]).unwrap()["state"], "lost");
         assert!(hub.wait_events(Some(0), short).await.0.is_empty());
 
         hub.set_policy(AgentPolicy::default());

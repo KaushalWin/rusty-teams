@@ -4,6 +4,7 @@ mod app_settings;
 pub mod body;
 pub mod bridge;
 pub mod changes;
+mod connection;
 mod demo;
 pub mod files;
 pub mod image_scale;
@@ -17,11 +18,11 @@ use std::collections::{BTreeSet, HashMap, HashSet};
 use std::sync::Arc;
 
 use app_base::ui_locale::tr_with;
-use chrono::{DateTime, Local};
+use chrono::{DateTime, Local, Utc};
 use gpui_kit::*;
 use mcp::install::{Homes, Location};
 use mcp::{
-    Access, AgentHub, AgentPolicy, McpEndpoint, Outcome, Proposal, ReactionOutcome,
+    Access, AgentHub, AgentPolicy, LiveConnection, McpEndpoint, Outcome, Proposal, ReactionOutcome,
     ReactionProposal, ServerHandle,
 };
 use store::Store;
@@ -96,6 +97,8 @@ pub struct AgentApi {
     announced_changes: HashSet<String>,
     revision_watchers: HashMap<String, Task<()>>,
     personal_messages: bridge::MessageReporter,
+    connection: connection::ConnectionWatch,
+    last_live: LiveState,
 }
 
 /// The command wrote or removed a draft in the store of the home org.
@@ -246,6 +249,8 @@ pub fn init(store: Arc<Store>, demo: bool, cx: &mut App) {
         announced_changes: HashSet::new(),
         revision_watchers: HashMap::new(),
         personal_messages: bridge::MessageReporter::from_now(),
+        connection: connection::ConnectionWatch::default(),
+        last_live: LiveState::Off,
     });
     bridge::drain_ui_events(receiver, api.downgrade(), cx);
     api.update(cx, |api, cx| {
@@ -270,6 +275,7 @@ pub fn watch(app: &Entity<AppState>, cx: &mut App) {
         AppEvent::EngineReady | AppEvent::PersonalSessionChanged => session_ready(&app, cx),
         AppEvent::Call => expire_call_changes(&app, cx),
         AppEvent::Status => live_changed(&app, cx),
+        AppEvent::ChatListRead { full } => chat_list_read(&app, *full, cx),
         AppEvent::Messages(chat_id) => personal_chat_changed(&app, chat_id, cx),
         AppEvent::Outbox {
             posted: Some(sent), ..
@@ -316,24 +322,63 @@ fn personal_chat_changed(app: &Entity<AppState>, chat_id: &str, cx: &mut App) {
     });
 }
 
-/// None while a connect is under way: it says neither that updates arrive nor that they stopped.
-fn updates_arrive(live: LiveState) -> Option<bool> {
-    match live {
-        LiveState::Live | LiveState::MessageLoss => Some(true),
-        LiveState::Reconnecting | LiveState::Failed => Some(false),
-        LiveState::Off | LiveState::Connecting => None,
-    }
+/// The hub belongs to the home org; a guest org has a connection of its own.
+fn home_api(app: &Entity<AppState>, cx: &App) -> Option<Entity<AgentApi>> {
+    handle(cx).filter(|api| Arc::ptr_eq(&api.read(cx).store, &app.read(cx).store))
 }
 
 fn live_changed(app: &Entity<AppState>, cx: &mut App) {
-    let state = app.read(cx);
-    // The hub belongs to the home org.
-    if !owns_store(&state.store, cx) {
+    let live = app.read(cx).live;
+    let Some(api) = home_api(app, cx) else {
         return;
-    }
-    if let (Some(up), Some(api)) = (updates_arrive(state.live), handle(cx)) {
-        api.read(cx).hub.live_connection(up);
-    }
+    };
+    api.update(cx, |api, _| {
+        if live == api.last_live {
+            return;
+        }
+        api.last_live = live;
+        if let Some(state) = api.connection.live_changed(live, Utc::now()) {
+            api.hub.connection_changed(state);
+        }
+    });
+}
+
+/// Reads what was written while the connection was down, then tells the agents that it is back.
+fn chat_list_read(app: &Entity<AppState>, full: bool, cx: &mut App) {
+    let Some(api) = home_api(app, cx) else {
+        return;
+    };
+    let Some(since) = api.update(cx, |api, _| api.connection.synced(full)) else {
+        return;
+    };
+    let (source, hub, store) = {
+        let api = api.read(cx);
+        (api.source.clone(), api.hub.clone(), api.store.clone())
+    };
+    let read = runtime::spawn(async move {
+        let policy = hub.policy();
+        if !policy.enabled {
+            return;
+        }
+        let ids = tokio::task::spawn_blocking(move || {
+            connection::conversations_to_read(&store, &policy, since)
+        })
+        .await
+        .unwrap_or_default();
+        let _ = mcp::TeamsSource::refresh_recent(source.as_ref(), ids).await;
+    });
+    api.update(cx, |_, cx| {
+        cx.spawn(async move |api, cx| {
+            let _ = read.await;
+            api.update(cx, |api, _| {
+                if api.connection.caught_up() {
+                    api.hub.connection_changed(LiveConnection::Restored);
+                }
+            })
+            .ok();
+        })
+        .detach();
+    });
 }
 
 fn expire_call_changes(app: &Entity<AppState>, cx: &mut App) {

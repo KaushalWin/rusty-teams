@@ -178,6 +178,10 @@ pub enum AppEvent {
         video: bool,
     },
     StatusMessage,
+    /// The chat list was read from Teams, with `full` the folders as well.
+    ChatListRead {
+        full: bool,
+    },
     /// The session is there and `engine` is set.
     EngineReady,
     PersonalSessionChanged,
@@ -3828,6 +3832,7 @@ impl AppState {
                 }
                 let first = self.last_sync.is_none();
                 self.last_sync = Some(at);
+                cx.emit(AppEvent::ChatListRead { full });
                 if !first {
                     return;
                 }
