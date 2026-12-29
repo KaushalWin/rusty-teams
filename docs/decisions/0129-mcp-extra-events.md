@@ -15,7 +15,7 @@ Sending these events to every agent would wake agents that do not expect them, a
 ## Decision
 
 - Four new events: `message_edited`, `message_deleted`, `own_message`, `late_message`. `wait_for_event` returns them only when `include` names them, `teams event watch` when `--type` does. In MCP Events each is a type of its own.
-- An extra event that was not asked for neither wakes the call nor counts for `quiet_seconds`.
+- An extra event that was not asked for neither wakes the call nor counts for `quiet_seconds`. Of those asked for, a deletion returns at once; the others wait for `quiet_seconds` like new messages, because they are part of the same talk.
 - The bridge finds them like changed reactions: it keeps the last known state of the newest 100 messages of each allowed conversation and compares when the engine says a conversation changed. There is no timer.
 - An edit or deletion counts when the message was known without it. An edit from before the start of the app is left out by its time. A deletion has no time, so one made while the app was closed can be reported after the start.
 - `message_deleted` carries ids and the sender, never the text.

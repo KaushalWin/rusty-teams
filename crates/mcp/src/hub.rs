@@ -1013,6 +1013,7 @@ impl EventKind {
             EventKind::NewMessage { .. }
                 | EventKind::UserTyping { .. }
                 | EventKind::UserSent { .. }
+                | EventKind::MessageEdited { .. }
                 | EventKind::OwnMessage { .. }
                 | EventKind::LateMessage { .. }
         )

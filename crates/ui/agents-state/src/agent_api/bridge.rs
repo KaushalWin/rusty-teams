@@ -350,8 +350,8 @@ async fn seed_watch<S: Send + 'static>(
 }
 
 /// A changed policy needs a reseed, a set flag a rescan; otherwise the tick has nothing to do.
-fn watch_work_due(seeded: Option<&AgentPolicy>, policy: &AgentPolicy, rescan: bool) -> bool {
-    seeded != Some(policy) || rescan
+fn watch_work_due(seeded: [Option<&AgentPolicy>; 2], policy: &AgentPolicy, rescan: bool) -> bool {
+    seeded.iter().any(|seeded| *seeded != Some(policy)) || rescan
 }
 
 pub async fn reseed_if_needed(
@@ -650,14 +650,14 @@ impl MessageReporter {
             (previous, current)
         };
         let mut changes: Vec<(String, DateTime<Utc>, MessageChange)> = current
-            .into_iter()
-            .filter(|(message_id, _)| !handled.contains(message_id))
+            .iter()
+            .filter(|(message_id, _)| !handled.contains(*message_id))
             .filter_map(|(message_id, now)| {
-                let before = previous.as_ref().and_then(|known| known.get(&message_id));
-                let stored_late = late.contains(&message_id)
+                let before = previous.as_ref().and_then(|known| known.get(message_id));
+                let stored_late = late.contains(message_id)
                     || (previous.is_some() && now.created_at <= watermark);
-                let change = self.change(before, &now, stored_late)?;
-                Some((message_id, now.created_at, change))
+                let change = self.change(before, now, stored_late)?;
+                Some((message_id.clone(), now.created_at, change))
             })
             .collect();
         if changes.is_empty() {
@@ -665,9 +665,13 @@ impl MessageReporter {
         }
         changes.sort_by(|left, right| (left.1, &left.0).cmp(&(right.1, &right.0)));
         let ids: Vec<String> = changes.iter().map(|(id, _, _)| id.clone()).collect();
-        let mut found = store
-            .messages_by_id(conversation_id, &ids)
-            .unwrap_or_default();
+        let Ok(mut found) = store.messages_by_id(conversation_id, &ids) else {
+            // The next look has to find these changes again, but not the messages just reported.
+            let mut known = previous.unwrap_or_default();
+            known.extend(current.into_iter().filter(|(id, _)| handled.contains(id)));
+            locked(&self.versions).replace(conversation_id, known);
+            return;
+        };
         for (message_id, _, change) in changes {
             if let Some(message) = found.remove(&message_id) {
                 push_message_change(hub, message, change, my_id);
@@ -805,7 +809,7 @@ pub fn spawn_message_bridge(engine: Arc<Engine>, hub: Arc<AgentHub>, source: Arc
                 }
                 // The policy is in memory; the store and `me_id` (SQLite) only when work is due.
                 if !watch_work_due(
-                    seeded.as_ref(),
+                    [seeded.as_ref(), versions_seeded.as_ref()],
                     &hub.policy(),
                     rescan.load(Ordering::SeqCst),
                 ) {
@@ -1713,9 +1717,13 @@ mod tests {
             enabled: !policy.enabled,
             ..AgentPolicy::default()
         };
-        assert!(watch_work_due(None, &policy, false));
-        assert!(watch_work_due(Some(&changed), &policy, false));
-        assert!(watch_work_due(Some(&policy), &policy, true));
-        assert!(!watch_work_due(Some(&policy), &policy, false));
+        assert!(watch_work_due([None, None], &policy, false));
+        assert!(watch_work_due(
+            [Some(&policy), Some(&changed)],
+            &policy,
+            false
+        ));
+        assert!(watch_work_due([Some(&policy); 2], &policy, true));
+        assert!(!watch_work_due([Some(&policy); 2], &policy, false));
     }
 }
