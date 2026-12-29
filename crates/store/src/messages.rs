@@ -701,8 +701,7 @@ impl Store {
         Ok(rows)
     }
 
-    /// Newest first: when each message was written and edited, and whether it is deleted. One with
-    /// nothing left in it counts as deleted: Teams does not always send the mark.
+    /// Newest first: when each message was written and edited, and whether it is deleted.
     pub fn message_versions(
         &self,
         conversation_id: &str,
@@ -710,10 +709,7 @@ impl Store {
     ) -> Result<Vec<(String, MessageVersion)>> {
         let connection = self.read()?;
         let mut statement = connection.prepare_cached(
-            "SELECT message_id, created_at, edited_at,
-                    deleted OR (body_html = '' AND attachments_json IN ('', '[]')
-                        AND call_event_json IS NULL)
-             FROM messages
+            "SELECT message_id, created_at, edited_at, deleted FROM messages
              WHERE conversation_id = ?1
              ORDER BY created_at DESC, message_id DESC LIMIT ?2",
         )?;

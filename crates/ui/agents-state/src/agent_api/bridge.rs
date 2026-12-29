@@ -1085,51 +1085,21 @@ mod tests {
     }
 
     #[test]
-    fn a_listing_without_the_marks_repeats_and_hides_nothing() {
+    fn an_edit_is_not_repeated_after_a_listing_without_its_mark() {
         let store = seeded_store();
         let hub = hub_with(&store);
         let mut reporter = seeded_reporter(&hub, &store);
         let old = message("old", ME, &[]);
-        let gone = message("gone", "user-ada", &[]);
-        let (old_edited, again) = (edited(&old, 0), edited(&old, 5));
-        let emptied = |record: &MessageRecord| MessageRecord {
-            body_html: String::new(),
-            ..record.clone()
-        };
-        let (gone, unmarked) = (emptied(&deleted(&gone)), emptied(&gone));
-        let first = [old_edited.clone(), gone.clone()];
-        let without_marks = [
-            MessageRecord {
-                edited_at: None,
-                ..old_edited.clone()
-            },
-            unmarked.clone(),
-        ];
-        for listed in [&first, &without_marks, &first] {
-            store.upsert_messages(listed).unwrap();
+        let first = edited(&old, 0);
+        for listed in [&first, &old, &first] {
+            store.upsert_messages(std::slice::from_ref(listed)).unwrap();
             report(&mut reporter, &hub, &store, &[]);
         }
-        let both = [("edited", "old".to_owned()), ("deleted", "gone".to_owned())];
-        let mut reported = changes(&hub);
-        reported.sort();
-        let mut expected = both.to_vec();
-        expected.sort();
-        assert_eq!(reported, expected);
+        assert_eq!(changes(&hub), [("edited", "old".to_owned())]);
 
-        store.upsert_messages(&[again]).unwrap();
+        store.upsert_messages(&[edited(&old, 5)]).unwrap();
         report(&mut reporter, &hub, &store, &[]);
-        assert_eq!(changes(&hub).len(), 3);
-
-        // Also after a restart in between, and when the deletion comes without its mark.
-        store.upsert_messages(&without_marks).unwrap();
-        let restarted_hub = hub_with(&store);
-        let mut restarted = seeded_reporter(&restarted_hub, &store);
-        store.upsert_messages(&[gone]).unwrap();
-        report(&mut restarted, &restarted_hub, &store, &[]);
-        assert!(changes(&restarted_hub).is_empty());
-        store.upsert_messages(&[emptied(&old)]).unwrap();
-        report(&mut restarted, &restarted_hub, &store, &[]);
-        assert_eq!(changes(&restarted_hub), [("deleted", "old".to_owned())]);
+        assert_eq!(changes(&hub).len(), 2);
     }
 
     #[test]
