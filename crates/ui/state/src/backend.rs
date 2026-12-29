@@ -1422,7 +1422,7 @@ async fn realtime_loop(
                             let presence_pass = presence_pass.clone();
                             let events = events.clone();
                             let missed = missed.clone();
-                            let before_sleep = gap.last_push.unwrap_or_else(Utc::now);
+                            let before_sleep = gap.before_sleep(Utc::now());
                             probe_task = Some(crate::wake::AbortOnDrop(tokio::spawn(async move {
                                 let probe_started = Instant::now();
                                 let outcome =
@@ -1756,6 +1756,9 @@ fn live_after(kind: StatusKind, live: bool) -> bool {
     }
 }
 
+/// Longer than the app needs to notice a wake.
+const PUSH_PAUSE: chrono::TimeDelta = chrono::TimeDelta::minutes(1);
+
 /// Tracks whether pushes may have been missed since live updates last worked.
 #[derive(Debug, Default)]
 struct LiveGap {
@@ -1763,6 +1766,8 @@ struct LiveGap {
     connected: bool,
     /// When the last push arrived, or the connect if none did yet. A drop is noticed only later, after a sleep hours later.
     last_push: Option<DateTime<Utc>>,
+    /// The last time without a push for a while: its last push before and its first one after.
+    pause: Option<(DateTime<Utc>, DateTime<Utc>)>,
     /// When the last push before the gap arrived.
     since: Option<DateTime<Utc>>,
 }
@@ -1810,7 +1815,18 @@ impl MissedUpdates {
 
 impl LiveGap {
     fn pushed(&mut self, at: DateTime<Utc>) {
-        self.last_push = Some(at);
+        let before = self.last_push.replace(at);
+        if let Some(before) = before.filter(|before| at - *before > PUSH_PAUSE) {
+            self.pause = Some((before, at));
+        }
+    }
+
+    /// The last push before the sleep that a wake ended. The first pushes after it can be handled
+    /// before the wake is noticed.
+    fn before_sleep(&self, now: DateTime<Utc>) -> DateTime<Utc> {
+        let just_ended = self.pause.filter(|(_, end)| now - *end < PUSH_PAUSE);
+        let before = just_ended.map(|(before, _)| before);
+        before.or(self.last_push).unwrap_or(now)
     }
 
     /// Since when pushes were missed, for the read that a connect or a message loss asks for.
@@ -2380,8 +2396,22 @@ mod tests {
     }
 
     #[test]
+    fn a_push_handled_before_the_wake_does_not_hide_the_sleep() {
+        let at = |second| DateTime::from_timestamp(second, 0).unwrap();
+        let mut gap = LiveGap::default();
+        assert_eq!(gap.before_sleep(at(5)), at(5));
+        gap.pushed(at(10));
+        assert_eq!(gap.before_sleep(at(7200)), at(10));
+        gap.pushed(at(7200));
+        gap.pushed(at(7201));
+        assert_eq!(gap.before_sleep(at(7202)), at(10));
+        assert_eq!(gap.before_sleep(at(7300)), at(7201), "a later sleep");
+    }
+
+    #[test]
     fn missed_updates_keep_their_first_time_until_a_read_takes_them() {
         let missed = MissedUpdates::default();
+        let at = |second| DateTime::from_timestamp(second, 0).unwrap();
         let taken = |since, quiet| Some(Missed { since, quiet });
         assert_eq!(missed.take(), None);
         missed.note(at(20), true);
