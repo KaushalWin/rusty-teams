@@ -60,9 +60,9 @@ pub use models::{
     ChannelMentions, ChannelNotificationLevel, ChannelNotifications, ChannelReadState,
     ChannelRecord, ChannelTabRecord, ChatPreview, ChatRecord, ConversationHit, DraftRecord,
     FolderRecord, GifRecord, ImageRecord, MemberRecord, MessageImportance, MessageRecord,
-    OutboxRecord, OutboxState, OutboxTarget, ReadHorizonRecord, RecentScope, ReminderRecord,
-    SavedRecording, SearchHit, Sidebar, SidebarTeam, SyncState, TeamLayoutRecord, TeamRecord,
-    TeamRights, UNKNOWN_USER_NAME, UNRESOLVED_NAME_PREFIX, is_bot_id, resolved_name,
+    MessageVersion, OutboxRecord, OutboxState, OutboxTarget, ReadHorizonRecord, RecentScope,
+    ReminderRecord, SavedRecording, SearchHit, Sidebar, SidebarTeam, SyncState, TeamLayoutRecord,
+    TeamRecord, TeamRights, UNKNOWN_USER_NAME, UNRESOLVED_NAME_PREFIX, is_bot_id, resolved_name,
 };
 pub use search::{HIGHLIGHT_END, HIGHLIGHT_START, MessageScope, is_cjk};
 pub use sidebar::{NameSortKey, folded_name, name_sort_key};

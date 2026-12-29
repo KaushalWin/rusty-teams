@@ -3,7 +3,7 @@ use std::sync::{Arc, Mutex, MutexGuard};
 use std::time::{Duration, Instant};
 
 use chrono::{DateTime, Utc};
-use serde::Serialize;
+use serde::{Deserialize, Serialize};
 use store::{
     AgentMeetingRecord, AgentProposalMention, AgentProposalRecord, AgentReactionRecord,
     AttachmentImage, Store,
@@ -708,6 +708,16 @@ impl ReactionOutcome {
     }
 }
 
+/// Events an agent gets only when it asks for them by name.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Deserialize, schemars::JsonSchema)]
+#[serde(rename_all = "snake_case")]
+pub enum ExtraEvent {
+    MessageEdited,
+    MessageDeleted,
+    OwnMessage,
+    LateMessage,
+}
+
 #[derive(Debug, Clone, PartialEq, Eq, Serialize)]
 #[serde(tag = "type", rename_all = "snake_case")]
 pub enum EventKind {
@@ -755,6 +765,36 @@ pub enum EventKind {
         conversation_id: String,
         message_id: String,
         reactions: Vec<ReactionInfo>,
+    },
+    MessageEdited {
+        conversation_id: String,
+        message_id: String,
+        sender: Option<String>,
+        own: bool,
+        edited_at: DateTime<Utc>,
+        preview: String,
+    },
+    MessageDeleted {
+        conversation_id: String,
+        message_id: String,
+        sender: Option<String>,
+        own: bool,
+    },
+    /// The user wrote it, here or in another Teams client.
+    OwnMessage {
+        conversation_id: String,
+        message_id: String,
+        sender: Option<String>,
+        preview: String,
+    },
+    /// Stored only after a newer message of the conversation, for example after a lost connection.
+    LateMessage {
+        conversation_id: String,
+        message_id: String,
+        sender: Option<String>,
+        own: bool,
+        sent_at: DateTime<Utc>,
+        preview: String,
     },
     /// A message that was on its way out waits for the user after all.
     ProposalHeld {
@@ -853,7 +893,7 @@ fn events_readable(store: &Store, policy: &AgentPolicy, conversation_id: &str) -
 
 impl EventKind {
     /// The names of the kinds, as `type` in JSON.
-    pub const TYPES: [&'static str; 12] = [
+    pub const TYPES: [&'static str; 16] = [
         "new_message",
         "user_typing",
         "user_sent",
@@ -866,7 +906,22 @@ impl EventKind {
         "free_writing_changed",
         "meeting_resolved",
         "change_resolved",
+        "message_edited",
+        "message_deleted",
+        "own_message",
+        "late_message",
     ];
+
+    /// The name an agent has to ask for to get this event. None for the events everybody gets.
+    pub fn extra(&self) -> Option<ExtraEvent> {
+        match self {
+            EventKind::MessageEdited { .. } => Some(ExtraEvent::MessageEdited),
+            EventKind::MessageDeleted { .. } => Some(ExtraEvent::MessageDeleted),
+            EventKind::OwnMessage { .. } => Some(ExtraEvent::OwnMessage),
+            EventKind::LateMessage { .. } => Some(ExtraEvent::LateMessage),
+            _ => None,
+        }
+    }
 
     /// Visibility for the `wait_for_event` tool. The notice that a user-granted write window
     /// closed still arrives when the access went with it.
@@ -934,6 +989,18 @@ impl EventKind {
             | EventKind::ReactionChanged {
                 conversation_id, ..
             }
+            | EventKind::MessageEdited {
+                conversation_id, ..
+            }
+            | EventKind::MessageDeleted {
+                conversation_id, ..
+            }
+            | EventKind::OwnMessage {
+                conversation_id, ..
+            }
+            | EventKind::LateMessage {
+                conversation_id, ..
+            }
             | EventKind::FreeWritingChanged {
                 conversation_id, ..
             } => conversation_id,
@@ -946,6 +1013,8 @@ impl EventKind {
             EventKind::NewMessage { .. }
                 | EventKind::UserTyping { .. }
                 | EventKind::UserSent { .. }
+                | EventKind::OwnMessage { .. }
+                | EventKind::LateMessage { .. }
         )
     }
 }
@@ -2474,6 +2543,15 @@ impl AgentHub {
             if answers_pending {
                 self.stale_pending(conversation_id);
             }
+            self.push_at(
+                EventKind::OwnMessage {
+                    conversation_id: conversation_id.to_owned(),
+                    message_id: message_id.to_owned(),
+                    sender,
+                    preview: preview.to_owned(),
+                },
+                created_at,
+            );
             return;
         }
         self.push_at(
@@ -2561,7 +2639,18 @@ impl AgentHub {
     }
 
     pub async fn wait_events(&self, since: Option<u64>, timeout: Duration) -> (Vec<Event>, u64) {
-        self.wait_events_scoped(since, timeout, Duration::ZERO, None)
+        self.wait_events_scoped(since, timeout, Duration::ZERO, None, &[])
+            .await
+    }
+
+    /// Like `wait_events`, with the extra events asked for.
+    pub async fn wait_events_including(
+        &self,
+        since: Option<u64>,
+        timeout: Duration,
+        include: &[ExtraEvent],
+    ) -> (Vec<Event>, u64) {
+        self.wait_events_scoped(since, timeout, Duration::ZERO, None, include)
             .await
     }
 
@@ -2571,7 +2660,7 @@ impl AgentHub {
         timeout: Duration,
         writers: &[String],
     ) -> (Vec<Event>, u64) {
-        self.wait_events_scoped(since, timeout, Duration::ZERO, Some(writers))
+        self.wait_events_scoped(since, timeout, Duration::ZERO, Some(writers), &[])
             .await
     }
 
@@ -2581,8 +2670,9 @@ impl AgentHub {
         timeout: Duration,
         quiet: Duration,
         writers: &[String],
+        include: &[ExtraEvent],
     ) -> (Vec<Event>, u64) {
-        self.wait_events_scoped(since, timeout, quiet, Some(writers))
+        self.wait_events_scoped(since, timeout, quiet, Some(writers), include)
             .await
     }
 
@@ -2592,6 +2682,7 @@ impl AgentHub {
         timeout: Duration,
         quiet: Duration,
         writers: Option<&[String]>,
+        include: &[ExtraEvent],
     ) -> (Vec<Event>, u64) {
         let deadline = tokio::time::Instant::now() + timeout;
         let last_seq = self.lock().last_seq;
@@ -2605,7 +2696,7 @@ impl AgentHub {
             tokio::pin!(notified);
             notified.as_mut().enable();
             let (events, next, quiet_base) =
-                self.events_for_wait(cursor, writers, !quiet.is_zero());
+                self.events_for_wait(cursor, writers, include, !quiet.is_zero());
             if events.is_empty() {
                 cursor = next;
                 if tokio::time::timeout_at(deadline, notified).await.is_err() {
@@ -2876,6 +2967,7 @@ impl AgentHub {
         &self,
         cursor: u64,
         writers: Option<&[String]>,
+        include: &[ExtraEvent],
         compute_quiet: bool,
     ) -> (Vec<Event>, u64, Option<tokio::time::Instant>) {
         let state = self.lock();
@@ -2884,6 +2976,7 @@ impl AgentHub {
             .events
             .iter()
             .filter(|event| event.seq > cursor)
+            .filter(|event| (event.kind.extra()).is_none_or(|extra| include.contains(&extra)))
             .filter(|event| event.kind.visible(&self.store, &policy))
             .filter(|event| revision_addressed_to(event, &state, writers))
             .cloned()
@@ -2901,7 +2994,7 @@ impl AgentHub {
 
     #[cfg(test)]
     fn events_after(&self, cursor: u64, writers: Option<&[String]>) -> (Vec<Event>, u64) {
-        let (events, next, _) = self.events_for_wait(cursor, writers, false);
+        let (events, next, _) = self.events_for_wait(cursor, writers, &[], false);
         (events, next)
     }
 
@@ -3076,7 +3169,8 @@ impl AgentHub {
         self.wake.notify_waiters();
     }
 
-    fn push_at(&self, kind: EventKind, at: DateTime<Utc>) {
+    /// Records an event that happened at `at`.
+    pub fn push_at(&self, kind: EventKind, at: DateTime<Utc>) {
         push_event_at(&mut self.lock(), kind, at);
         self.wake.notify_waiters();
     }
@@ -5059,6 +5153,7 @@ mod tests {
                 Duration::from_secs(3),
                 Duration::from_millis(250),
                 &[],
+                &[],
             )
             .await;
         emitter.await.unwrap();
@@ -5073,6 +5168,84 @@ mod tests {
             elapsed >= Duration::from_millis(400),
             "expected quiet reset across burst, elapsed={elapsed:?}"
         );
+    }
+
+    fn edited(conversation_id: &str) -> EventKind {
+        EventKind::MessageEdited {
+            conversation_id: conversation_id.to_owned(),
+            message_id: "m1".to_owned(),
+            sender: Some("Ada".to_owned()),
+            own: false,
+            edited_at: Utc::now(),
+            preview: "new text".to_owned(),
+        }
+    }
+
+    #[tokio::test]
+    async fn extra_events_reach_only_who_asked_for_them() {
+        let (hub, _events, store) = hub_with(open_policy());
+        seed_chats(&store, &["c1"]);
+        let cursor = hub.last_seq();
+        hub.message_arrived("c1", "mine", true, Utc::now(), None, "mine");
+        hub.push_at(edited("c1"), Utc::now());
+
+        let short = Duration::from_millis(30);
+        let (events, next) = hub.wait_events(Some(cursor), short).await;
+        assert!(events.is_empty(), "{events:?}");
+        assert_eq!(next, hub.last_seq());
+
+        let (events, _) = hub
+            .wait_events_including(Some(cursor), short, &[ExtraEvent::OwnMessage])
+            .await;
+        assert_eq!(events.len(), 1);
+        assert!(matches!(events[0].kind, EventKind::OwnMessage { .. }));
+        assert_eq!(
+            serde_json::to_value(&events[0]).unwrap()["type"],
+            "own_message"
+        );
+    }
+
+    #[tokio::test]
+    async fn an_extra_event_nobody_asked_for_does_not_hold_back_a_quiet_chat() {
+        let (hub, _events, store) = hub_with(open_policy());
+        seed_chats(&store, &["c1"]);
+        let cursor = hub.last_seq();
+        hub.message_arrived("c1", "m1", false, Utc::now(), None, "one");
+        tokio::time::sleep(Duration::from_millis(150)).await;
+        hub.message_arrived("c1", "mine", true, Utc::now(), None, "mine");
+        let quiet = Duration::from_millis(100);
+        let (events, _) = hub
+            .wait_events_quiet_for(Some(cursor), Duration::ZERO, quiet, &[], &[])
+            .await;
+        assert_eq!(events.len(), 1);
+    }
+
+    #[tokio::test]
+    async fn extra_events_of_a_chat_that_is_not_allowed_stay_hidden() {
+        let (hub, _events, store) = hub_with(AgentPolicy {
+            chats: Access::Selected(["c1".to_owned()].into()),
+            channels: Access::None,
+            ..open_policy()
+        });
+        seed_chats(&store, &["c1", "secret"]);
+        let cursor = hub.last_seq();
+        hub.push_at(edited("secret"), Utc::now());
+        hub.push_at(
+            EventKind::MessageDeleted {
+                conversation_id: "secret".to_owned(),
+                message_id: "m2".to_owned(),
+                sender: None,
+                own: false,
+            },
+            Utc::now(),
+        );
+        hub.push_at(edited("c1"), Utc::now());
+        let include = [ExtraEvent::MessageEdited, ExtraEvent::MessageDeleted];
+        let (events, _) = hub
+            .wait_events_including(Some(cursor), Duration::from_millis(30), &include)
+            .await;
+        assert_eq!(events.len(), 1);
+        assert_eq!(events[0].kind.conversation_id(), "c1");
     }
 
     #[tokio::test]
@@ -5095,6 +5268,7 @@ mod tests {
                 Some(cursor),
                 Duration::from_secs(3),
                 Duration::from_secs(5),
+                &[],
                 &[],
             )
             .await;
@@ -5121,6 +5295,7 @@ mod tests {
                 Duration::ZERO,
                 Duration::from_millis(600),
                 &[],
+                &[],
             )
             .await;
         assert!(events.is_empty());
@@ -5132,6 +5307,7 @@ mod tests {
                 Duration::from_millis(350),
                 Duration::from_millis(600),
                 &[],
+                &[],
             )
             .await;
         assert!(events.is_empty());
@@ -5142,6 +5318,7 @@ mod tests {
                 Some(next),
                 Duration::from_secs(2),
                 Duration::from_millis(600),
+                &[],
                 &[],
             )
             .await;
@@ -5176,6 +5353,7 @@ mod tests {
                 Some(cursor),
                 Duration::from_secs(2),
                 Duration::from_millis(220),
+                &[],
                 &[],
             )
             .await;
@@ -5221,6 +5399,7 @@ mod tests {
                 Duration::from_secs(2),
                 Duration::from_millis(200),
                 &[],
+                &[],
             )
             .await;
         let elapsed = start.elapsed();
@@ -5265,6 +5444,7 @@ mod tests {
                 Duration::from_secs(2),
                 Duration::from_millis(240),
                 &[],
+                &[],
             )
             .await;
         let waited_from_allowed = allowed_at.elapsed();
@@ -5293,7 +5473,13 @@ mod tests {
         hub.message_arrived("c1", "m1", false, Utc::now(), None, "one");
         let start = tokio::time::Instant::now();
         let (events, next) = hub
-            .wait_events_quiet_for(Some(cursor), Duration::from_secs(2), Duration::ZERO, &[])
+            .wait_events_quiet_for(
+                Some(cursor),
+                Duration::from_secs(2),
+                Duration::ZERO,
+                &[],
+                &[],
+            )
             .await;
         assert_eq!(events.len(), 1);
         assert_eq!(next, events[0].seq);
@@ -5306,6 +5492,7 @@ mod tests {
                 Some(cursor),
                 Duration::from_secs(2),
                 Duration::from_millis(120),
+                &[],
                 &[],
             )
             .await;

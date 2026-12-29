@@ -6499,6 +6499,26 @@ async fn wait_for_event_quiet_seconds_batches_messages_using_receipt_time() {
 }
 
 #[tokio::test]
+async fn wait_for_event_brings_own_messages_only_when_included() {
+    let harness = Harness::start(true).await;
+    let client = harness.client().await;
+    let cursor = harness.hub.last_seq();
+    harness
+        .hub
+        .message_arrived(ALLOWED_CHAT, "own1", true, Utc::now(), None, "mine");
+
+    let without = json!({"timeout_seconds": 1, "since": cursor});
+    let (_, body) = call(&client, "wait_for_event", without).await;
+    assert_eq!(json_of(&body)["events"], json!([]));
+
+    let with = json!({"timeout_seconds": 1, "since": cursor, "include": ["own_message"]});
+    let (_, body) = call(&client, "wait_for_event", with).await;
+    let body = json_of(&body);
+    assert_eq!(body["events"][0]["type"], "own_message");
+    assert_eq!(body["events"][0]["message_id"], "own1");
+}
+
+#[tokio::test]
 async fn wait_for_event_quiet_seconds_timeout_keeps_cursor() {
     let harness = Harness::start(true).await;
     let client = harness.client().await;

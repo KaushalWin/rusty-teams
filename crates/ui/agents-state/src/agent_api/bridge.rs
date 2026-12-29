@@ -8,9 +8,10 @@ use app_base::ui_locale::tr_with;
 use chrono::{DateTime, Local, Utc};
 use gpui_kit::*;
 use mcp::{
-    AgentHub, AgentPolicy, MessageAction, Proposal, ReactionOutcome, ReactionProposal, UiEvent,
+    AgentHub, AgentPolicy, EventKind, MessageAction, Proposal, ReactionOutcome, ReactionProposal,
+    UiEvent,
 };
-use store::{MessageRecord, Store};
+use store::{MessageRecord, MessageVersion, Store};
 use teams_core::CoreEvent;
 use tokio::sync::mpsc::UnboundedReceiver;
 
@@ -27,6 +28,7 @@ const PREVIEW_CHARACTERS: usize = 200;
 const NEW_MESSAGE_BATCH: usize = 50;
 const CLOCK_SKEW_ALLOWANCE: chrono::TimeDelta = chrono::TimeDelta::minutes(2);
 const REACTION_WATCH_WINDOW: usize = 50;
+const MESSAGE_WATCH_WINDOW: usize = 100;
 const THUMBNAIL_EDGE: u32 = 96;
 const SEED_RETRY: std::time::Duration = std::time::Duration::from_secs(5);
 
@@ -182,18 +184,25 @@ pub fn apply(
     }
 }
 
-#[derive(Default)]
-pub struct ReactionWatch {
-    hashes: HashMap<String, HashMap<String, u64>>,
+/// The last known state of the newest messages, by conversation and message id.
+pub struct StateWatch<S> {
+    states: HashMap<String, HashMap<String, S>>,
 }
 
-impl ReactionWatch {
+pub type ReactionWatch = StateWatch<u64>;
+
+impl<S> Default for StateWatch<S> {
+    fn default() -> Self {
+        StateWatch {
+            states: HashMap::new(),
+        }
+    }
+}
+
+impl StateWatch<u64> {
     /// The first look at a conversation only records the state.
     pub fn observe(&mut self, conversation_id: &str, current: HashMap<String, u64>) -> Vec<String> {
-        let Some(previous) = self
-            .hashes
-            .insert(conversation_id.to_owned(), current.clone())
-        else {
+        let Some(previous) = self.replace(conversation_id, current.clone()) else {
             return Vec::new();
         };
         current
@@ -204,25 +213,35 @@ impl ReactionWatch {
             .map(|(message_id, _)| message_id)
             .collect()
     }
+}
+
+impl<S> StateWatch<S> {
+    fn replace(
+        &mut self,
+        conversation_id: &str,
+        current: HashMap<String, S>,
+    ) -> Option<HashMap<String, S>> {
+        self.states.insert(conversation_id.to_owned(), current)
+    }
 
     pub fn forget(&mut self, conversation_id: &str) {
-        self.hashes.remove(conversation_id);
+        self.states.remove(conversation_id);
     }
 
     pub fn clear(&mut self) {
-        self.hashes.clear();
+        self.states.clear();
     }
 
     pub fn known(&self) -> Vec<String> {
-        self.hashes.keys().cloned().collect()
+        self.states.keys().cloned().collect()
     }
 
     fn knows_conversation(&self, conversation_id: &str) -> bool {
-        self.hashes.contains_key(conversation_id)
+        self.states.contains_key(conversation_id)
     }
 
     fn retain_readable(&mut self, policy: &AgentPolicy) {
-        self.hashes
+        self.states
             .retain(|conversation_id, _| policy.can_read_any_kind(conversation_id));
     }
 
@@ -231,8 +250,8 @@ impl ReactionWatch {
         self.knows_conversation(conversation_id)
     }
 
-    fn seed(&mut self, conversation_id: &str, state: HashMap<String, u64>) {
-        self.hashes
+    fn seed(&mut self, conversation_id: &str, state: HashMap<String, S>) {
+        self.states
             .entry(conversation_id.to_owned())
             .or_insert(state);
     }
@@ -255,8 +274,9 @@ fn known_conversation_ids(store: &Store) -> Vec<String> {
 }
 
 pub type SharedWatch = Mutex<ReactionWatch>;
+type SharedVersions = Mutex<StateWatch<MessageVersion>>;
 
-fn locked(watch: &SharedWatch) -> std::sync::MutexGuard<'_, ReactionWatch> {
+fn locked<S>(watch: &Mutex<StateWatch<S>>) -> std::sync::MutexGuard<'_, StateWatch<S>> {
     watch
         .lock()
         .unwrap_or_else(|poisoned| poisoned.into_inner())
@@ -277,13 +297,35 @@ pub async fn seed_reaction_watch(
     let Some(my_user_id) = my_user_id.map(str::to_owned) else {
         return false;
     };
+    seed_watch(watch, &policy, store, move |store, conversation_id| {
+        reaction_state(store, conversation_id, &my_user_id)
+    })
+    .await;
+    true
+}
+
+async fn seed_versions(versions: &SharedVersions, policy: &AgentPolicy, store: &Arc<Store>) {
+    if policy.enabled {
+        seed_watch(versions, policy, store, message_versions).await;
+    } else {
+        locked(versions).clear();
+    }
+}
+
+/// Records the state of every readable conversation that is not watched yet.
+async fn seed_watch<S: Send + 'static>(
+    watch: &Mutex<StateWatch<S>>,
+    policy: &AgentPolicy,
+    store: &Arc<Store>,
+    read: impl Fn(&Store, &str) -> HashMap<String, S> + Send + 'static,
+) {
     let wanted: Vec<String> = known_conversation_ids(store)
         .into_iter()
         .filter(|conversation_id| policy.can_read_any_kind(conversation_id))
         .collect();
     let fresh: Vec<String> = {
         let mut watch = locked(watch);
-        watch.retain_readable(&policy);
+        watch.retain_readable(policy);
         wanted
             .into_iter()
             .filter(|conversation_id| !watch.knows_conversation(conversation_id))
@@ -294,7 +336,7 @@ pub async fn seed_reaction_watch(
         fresh
             .into_iter()
             .map(|conversation_id| {
-                let state = reaction_state(&store, &conversation_id, &my_user_id);
+                let state = read(&store, &conversation_id);
                 (conversation_id, state)
             })
             .collect::<Vec<_>>()
@@ -305,7 +347,6 @@ pub async fn seed_reaction_watch(
     for (conversation_id, state) in seeds {
         watch.seed(&conversation_id, state);
     }
-    true
 }
 
 /// A changed policy needs a reseed, a set flag a rescan; otherwise the tick has nothing to do.
@@ -478,7 +519,23 @@ fn own_reactions(
         .collect()
 }
 
-/// Tells the agents about the messages after `watermark` and moves it on.
+fn preview_of(message: &MessageRecord) -> String {
+    store::plain_text(&message.body_html)
+        .chars()
+        .take(PREVIEW_CHARACTERS)
+        .collect()
+}
+
+fn message_versions(store: &Store, conversation_id: &str) -> HashMap<String, MessageVersion> {
+    store
+        .message_versions(conversation_id, MESSAGE_WATCH_WINDOW)
+        .unwrap_or_default()
+        .into_iter()
+        .collect()
+}
+
+/// Tells the agents about the messages after `watermark` and moves it on. Returns the ids it
+/// read, except those of `late`.
 fn report_new_messages(
     store: &Store,
     hub: &AgentHub,
@@ -486,7 +543,8 @@ fn report_new_messages(
     watermark: &mut DateTime<Utc>,
     late: &HashSet<String>,
     my_id: Option<&str>,
-) {
+) -> HashSet<String> {
+    let mut handled = HashSet::new();
     loop {
         let Ok(messages) = store.messages_after(conversation_id, *watermark, NEW_MESSAGE_BATCH)
         else {
@@ -495,14 +553,15 @@ fn report_new_messages(
         let batch_full = messages.len() == NEW_MESSAGE_BATCH;
         for message in messages {
             *watermark = (*watermark).max(message.created_at);
-            if message.deleted || late.contains(&message.message_id) {
+            if late.contains(&message.message_id) {
+                continue;
+            }
+            handled.insert(message.message_id.clone());
+            if message.deleted {
                 continue;
             }
             let sender_is_me = my_id.is_some() && message.sender_id.as_deref() == my_id;
-            let preview: String = store::plain_text(&message.body_html)
-                .chars()
-                .take(PREVIEW_CHARACTERS)
-                .collect();
+            let preview = preview_of(&message);
             hub.message_arrived(
                 conversation_id,
                 &message.message_id,
@@ -516,46 +575,175 @@ fn report_new_messages(
             break;
         }
     }
+    handled
 }
 
-/// New messages of a personal account. It has no engine to subscribe to: the app says which chat
-/// changed.
-pub struct PersonalMessages {
+enum MessageChange {
+    Edited(DateTime<Utc>),
+    Deleted,
+    Late,
+}
+
+/// Tells the agents about new, late, edited and deleted messages. The engine or, for a personal
+/// account, the app says which conversation changed.
+pub struct MessageReporter {
     started_at: DateTime<Utc>,
     watermarks: HashMap<String, DateTime<Utc>>,
+    versions: Arc<SharedVersions>,
 }
 
-impl PersonalMessages {
+impl MessageReporter {
     pub fn from_now() -> Self {
-        PersonalMessages {
+        MessageReporter {
             started_at: Utc::now() - CLOCK_SKEW_ALLOWANCE,
             watermarks: HashMap::new(),
+            versions: Arc::default(),
         }
     }
 
-    pub fn chat_changed(
+    /// Compares every watched conversation, after changes went by unseen.
+    fn rescan(&mut self, store: &Store, hub: &AgentHub, my_id: Option<&str>) {
+        let known = locked(&self.versions).known();
+        for conversation_id in known {
+            self.conversation_changed(store, hub, &conversation_id, &HashSet::new(), my_id);
+        }
+    }
+
+    /// `late`: messages the engine stored outside the usual order.
+    pub fn conversation_changed(
         &mut self,
         store: &Store,
         hub: &AgentHub,
-        chat_id: &str,
+        conversation_id: &str,
+        late: &HashSet<String>,
         my_id: Option<&str>,
     ) {
         let watermark = self
             .watermarks
-            .entry(chat_id.to_owned())
+            .entry(conversation_id.to_owned())
             .or_insert(self.started_at);
-        report_new_messages(store, hub, chat_id, watermark, &HashSet::new(), my_id);
+        let handled = report_new_messages(store, hub, conversation_id, watermark, late, my_id);
+        let watermark = *watermark;
+        let policy = hub.policy();
+        if !(policy.enabled && policy.can_read_any_kind(conversation_id)) {
+            locked(&self.versions).forget(conversation_id);
+            return;
+        }
+        let (previous, current) = {
+            let mut versions = locked(&self.versions);
+            let current = message_versions(store, conversation_id);
+            let previous = versions.replace(conversation_id, current.clone());
+            (previous, current)
+        };
+        let mut changes: Vec<(String, DateTime<Utc>, MessageChange)> = current
+            .into_iter()
+            .filter(|(message_id, _)| !handled.contains(message_id))
+            .filter_map(|(message_id, now)| {
+                let before = previous.as_ref().and_then(|known| known.get(&message_id));
+                let stored_late = late.contains(&message_id)
+                    || (previous.is_some() && now.created_at <= watermark);
+                let change = self.change(before, &now, stored_late)?;
+                Some((message_id, now.created_at, change))
+            })
+            .collect();
+        if changes.is_empty() {
+            return;
+        }
+        changes.sort_by(|left, right| (left.1, &left.0).cmp(&(right.1, &right.0)));
+        let ids: Vec<String> = changes.iter().map(|(id, _, _)| id.clone()).collect();
+        let mut found = store
+            .messages_by_id(conversation_id, &ids)
+            .unwrap_or_default();
+        for (message_id, _, change) in changes {
+            if let Some(message) = found.remove(&message_id) {
+                push_message_change(hub, message, change, my_id);
+            }
+        }
+    }
+
+    /// What was before the start is not reported: an edit has its time, a deletion has none and
+    /// needs the state from before.
+    fn change(
+        &self,
+        before: Option<&MessageVersion>,
+        now: &MessageVersion,
+        stored_late: bool,
+    ) -> Option<MessageChange> {
+        if now.deleted {
+            return before
+                .is_some_and(|before| !before.deleted)
+                .then_some(MessageChange::Deleted);
+        }
+        if before.is_none() && stored_late && now.created_at > self.started_at {
+            return Some(MessageChange::Late);
+        }
+        now.edited_at
+            .filter(|edited_at| *edited_at > self.started_at)
+            .filter(|_| before.is_none_or(|before| now.edited_at > before.edited_at))
+            .map(MessageChange::Edited)
     }
 }
 
+fn push_message_change(
+    hub: &AgentHub,
+    message: MessageRecord,
+    change: MessageChange,
+    my_id: Option<&str>,
+) {
+    let own = my_id.is_some() && message.sender_id.as_deref() == my_id;
+    let preview = preview_of(&message);
+    let MessageRecord {
+        conversation_id,
+        message_id,
+        sender_name: sender,
+        created_at,
+        ..
+    } = message;
+    let (kind, at) = match change {
+        MessageChange::Edited(edited_at) => (
+            EventKind::MessageEdited {
+                conversation_id,
+                message_id,
+                sender,
+                own,
+                edited_at,
+                preview,
+            },
+            edited_at,
+        ),
+        MessageChange::Deleted => (
+            EventKind::MessageDeleted {
+                conversation_id,
+                message_id,
+                sender,
+                own,
+            },
+            Utc::now(),
+        ),
+        MessageChange::Late => (
+            EventKind::LateMessage {
+                conversation_id,
+                message_id,
+                sender,
+                own,
+                sent_at: created_at,
+                preview,
+            },
+            created_at,
+        ),
+    };
+    hub.push_at(kind, at);
+}
+
 pub fn spawn_message_bridge(engine: Arc<Engine>, hub: Arc<AgentHub>, source: Arc<AppSource>) {
-    let started_at = Utc::now() - CLOCK_SKEW_ALLOWANCE;
+    let mut reporter = MessageReporter::from_now();
     let watch: Arc<SharedWatch> = Arc::default();
     let rescan = Arc::new(AtomicBool::new(false));
     let wake = Arc::new(tokio::sync::Notify::new());
     drop(runtime::spawn({
-        let (watch, hub, source, rescan, wake) = (
+        let (watch, versions, hub, source, rescan, wake) = (
             watch.clone(),
+            reporter.versions.clone(),
             hub.clone(),
             source.clone(),
             rescan.clone(),
@@ -563,6 +751,7 @@ pub fn spawn_message_bridge(engine: Arc<Engine>, hub: Arc<AgentHub>, source: Arc
         );
         async move {
             let mut seeded: Option<AgentPolicy> = None;
+            let mut versions_seeded: Option<AgentPolicy> = None;
             let mut ticker = tokio::time::interval(SEED_RETRY);
             ticker.set_missed_tick_behavior(tokio::time::MissedTickBehavior::Delay);
             loop {
@@ -581,6 +770,11 @@ pub fn spawn_message_bridge(engine: Arc<Engine>, hub: Arc<AgentHub>, source: Arc
                 let Ok(store) = mcp::TeamsSource::store(source.as_ref()) else {
                     continue;
                 };
+                let policy = hub.policy();
+                if versions_seeded.as_ref() != Some(&policy) {
+                    seed_versions(&versions, &policy, &store).await;
+                    versions_seeded = Some(policy);
+                }
                 let my_id = mcp::TeamsSource::me_id(source.as_ref());
                 reseed_if_needed(&watch, &mut seeded, &hub, &store, my_id.as_deref()).await;
                 if rescan.swap(false, Ordering::SeqCst) {
@@ -595,7 +789,6 @@ pub fn spawn_message_bridge(engine: Arc<Engine>, hub: Arc<AgentHub>, source: Arc
     }));
     drop(runtime::spawn(async move {
         let mut receiver = engine.subscribe();
-        let mut watermarks: HashMap<String, DateTime<Utc>> = HashMap::new();
         let mut stored_late: HashMap<String, HashSet<String>> = HashMap::new();
         loop {
             let conversation_id = match receiver.recv().await {
@@ -614,6 +807,18 @@ pub fn spawn_message_bridge(engine: Arc<Engine>, hub: Arc<AgentHub>, source: Arc
                 Err(tokio::sync::broadcast::error::RecvError::Lagged(_)) => {
                     rescan.store(true, Ordering::SeqCst);
                     wake.notify_one();
+                    let Ok(store) = mcp::TeamsSource::store(source.as_ref()) else {
+                        continue;
+                    };
+                    let my_id = mcp::TeamsSource::me_id(source.as_ref());
+                    let hub = hub.clone();
+                    let rescanned = tokio::task::spawn_blocking(move || {
+                        reporter.rescan(&store, &hub, my_id.as_deref());
+                        reporter
+                    })
+                    .await;
+                    let Ok(rescanned) = rescanned else { return };
+                    reporter = rescanned;
                     continue;
                 }
                 Err(tokio::sync::broadcast::error::RecvError::Closed) => return,
@@ -622,18 +827,8 @@ pub fn spawn_message_bridge(engine: Arc<Engine>, hub: Arc<AgentHub>, source: Arc
                 continue;
             };
             let my_id = mcp::TeamsSource::me_id(source.as_ref());
-            let watermark = watermarks
-                .entry(conversation_id.clone())
-                .or_insert(started_at);
             let late = stored_late.remove(&conversation_id).unwrap_or_default();
-            report_new_messages(
-                &store,
-                &hub,
-                &conversation_id,
-                watermark,
-                &late,
-                my_id.as_deref(),
-            );
+            reporter.conversation_changed(&store, &hub, &conversation_id, &late, my_id.as_deref());
             let (watch, hub, store, conversation_id) = (
                 watch.clone(),
                 hub.clone(),
@@ -657,16 +852,16 @@ mod tests {
 
     use chrono::{TimeZone, Utc};
     use mcp::{
-        Access, AgentPolicy, EventKind, MessageAction, NewProposal, NewReactionProposal,
-        ReactionOutcome, UiEvent,
+        Access, AgentPolicy, EventKind, ExtraEvent, MessageAction, NewProposal,
+        NewReactionProposal, ReactionOutcome, UiEvent,
     };
     use serde_json::json;
     use store::{MessageRecord, Store};
 
     use super::{
-        AgentHub, ReactionWatch, SharedWatch, apply, expire_reaction_proposals, locked,
-        publish_reaction_changes, reactions_hash, rescan_watched, reseed_if_needed,
-        seed_reaction_watch, watch_work_due,
+        AgentHub, MessageReporter, ReactionWatch, SharedWatch, apply, expire_reaction_proposals,
+        locked, publish_reaction_changes, reactions_hash, rescan_watched, reseed_if_needed,
+        seed_reaction_watch, seed_versions, watch_work_due,
     };
     use crate::runtime;
 
@@ -738,13 +933,13 @@ mod tests {
     fn a_personal_chat_tells_the_agents_about_each_new_message_once() {
         let store = seeded_store();
         let hub = hub_with(&store);
-        let mut personal = super::PersonalMessages::from_now();
+        let mut personal = super::MessageReporter::from_now();
         let arrived = |hub: &AgentHub| {
             (events(hub).iter())
                 .filter(|kind| matches!(kind, EventKind::NewMessage { .. }))
                 .count()
         };
-        personal.chat_changed(&store, &hub, CONVERSATION, Some(ME));
+        personal.conversation_changed(&store, &hub, CONVERSATION, &HashSet::new(), Some(ME));
         assert_eq!(
             arrived(&hub),
             0,
@@ -754,9 +949,210 @@ mod tests {
         let mut fresh = message("fresh", "someone", &[]);
         fresh.created_at = Utc::now();
         store.upsert_messages(&[fresh]).unwrap();
-        personal.chat_changed(&store, &hub, CONVERSATION, Some(ME));
-        personal.chat_changed(&store, &hub, CONVERSATION, Some(ME));
+        personal.conversation_changed(&store, &hub, CONVERSATION, &HashSet::new(), Some(ME));
+        personal.conversation_changed(&store, &hub, CONVERSATION, &HashSet::new(), Some(ME));
         assert_eq!(arrived(&hub), 1);
+    }
+
+    fn changes(hub: &AgentHub) -> Vec<(&'static str, String)> {
+        let all = [
+            ExtraEvent::MessageEdited,
+            ExtraEvent::MessageDeleted,
+            ExtraEvent::OwnMessage,
+            ExtraEvent::LateMessage,
+        ];
+        run(hub.wait_events_including(Some(0), Duration::from_millis(20), &all))
+            .0
+            .into_iter()
+            .map(|event| match event.kind {
+                EventKind::NewMessage { message_id, .. } => ("new", message_id),
+                EventKind::MessageEdited { message_id, .. } => ("edited", message_id),
+                EventKind::MessageDeleted { message_id, .. } => ("deleted", message_id),
+                EventKind::OwnMessage { message_id, .. } => ("own", message_id),
+                EventKind::LateMessage { message_id, .. } => ("late", message_id),
+                other => panic!("{other:?}"),
+            })
+            .collect()
+    }
+
+    fn written(message_id: &str, sender_id: &str, seconds: i64) -> MessageRecord {
+        MessageRecord {
+            created_at: Utc::now() + chrono::Duration::seconds(seconds),
+            ..message(message_id, sender_id, &[])
+        }
+    }
+
+    fn edited(record: &MessageRecord, seconds: i64) -> MessageRecord {
+        MessageRecord {
+            edited_at: Some(Utc::now() + chrono::Duration::seconds(seconds)),
+            body_html: "<p>changed</p>".to_owned(),
+            ..record.clone()
+        }
+    }
+
+    fn deleted(record: &MessageRecord) -> MessageRecord {
+        MessageRecord {
+            deleted: true,
+            ..record.clone()
+        }
+    }
+
+    fn seeded_reporter(hub: &AgentHub, store: &Arc<Store>) -> MessageReporter {
+        let reporter = MessageReporter::from_now();
+        run(seed_versions(&reporter.versions, &hub.policy(), store));
+        reporter
+    }
+
+    fn report(reporter: &mut MessageReporter, hub: &AgentHub, store: &Store, late: &[&str]) {
+        let late = late.iter().map(|id| (*id).to_owned()).collect();
+        reporter.conversation_changed(store, hub, CONVERSATION, &late, Some(ME));
+    }
+
+    #[test]
+    fn an_edit_and_a_deletion_are_each_reported_once() {
+        let store = seeded_store();
+        let hub = hub_with(&store);
+        let mut reporter = seeded_reporter(&hub, &store);
+        let old = message("old", ME, &[]);
+
+        store.upsert_messages(&[edited(&old, 0)]).unwrap();
+        report(&mut reporter, &hub, &store, &[]);
+        report(&mut reporter, &hub, &store, &[]);
+        assert_eq!(changes(&hub), [("edited", "old".to_owned())]);
+
+        store.upsert_messages(&[edited(&old, 5)]).unwrap();
+        report(&mut reporter, &hub, &store, &[]);
+        store.upsert_messages(&[deleted(&edited(&old, 9))]).unwrap();
+        report(&mut reporter, &hub, &store, &[]);
+        report(&mut reporter, &hub, &store, &[]);
+        let kinds: Vec<_> = changes(&hub).into_iter().map(|(kind, _)| kind).collect();
+        assert_eq!(kinds, ["edited", "edited", "deleted"]);
+        assert!(events(&hub).is_empty(), "nobody asked for them");
+    }
+
+    #[test]
+    fn edits_and_deletions_from_before_the_start_stay_silent() {
+        let store = seeded_store();
+        let old = message("old", ME, &[]);
+        let gone = message("gone", "user-ada", &[]);
+        store
+            .upsert_messages(&[edited(&old, -3600), deleted(&gone)])
+            .unwrap();
+        let hub = hub_with(&store);
+        let mut seeded = seeded_reporter(&hub, &store);
+        report(&mut seeded, &hub, &store, &[]);
+        let mut unseeded = MessageReporter::from_now();
+        report(&mut unseeded, &hub, &store, &[]);
+
+        // An edit made while the app was closed arrives with the first sync.
+        store.upsert_messages(&[edited(&old, -1800)]).unwrap();
+        report(&mut seeded, &hub, &store, &[]);
+        assert!(changes(&hub).is_empty());
+    }
+
+    #[test]
+    fn a_new_message_that_is_already_edited_is_only_new() {
+        let store = seeded_store();
+        let hub = hub_with(&store);
+        let mut reporter = seeded_reporter(&hub, &store);
+        let fresh = written("fresh", "user-ada", 0);
+        store.upsert_messages(&[edited(&fresh, 1)]).unwrap();
+        report(&mut reporter, &hub, &store, &[]);
+        report(&mut reporter, &hub, &store, &[]);
+        assert_eq!(changes(&hub), [("new", "fresh".to_owned())]);
+    }
+
+    #[test]
+    fn own_messages_are_marked_and_new_ones_come_as_before() {
+        let store = seeded_store();
+        let hub = hub_with(&store);
+        let mut reporter = seeded_reporter(&hub, &store);
+        store
+            .upsert_messages(&[written("theirs", "user-ada", 0), written("mine", ME, 1)])
+            .unwrap();
+        report(&mut reporter, &hub, &store, &[]);
+        let expected = [("new", "theirs".to_owned()), ("own", "mine".to_owned())];
+        assert_eq!(changes(&hub), expected);
+        assert_eq!(events(&hub).len(), 1);
+    }
+
+    #[test]
+    fn messages_stored_after_a_newer_one_are_late() {
+        let store = seeded_store();
+        let hub = hub_with(&store);
+        let mut reporter = seeded_reporter(&hub, &store);
+        store
+            .upsert_messages(&[written("newest", "user-ada", 0)])
+            .unwrap();
+        report(&mut reporter, &hub, &store, &[]);
+        // The gap before it is filled, and a page of history comes with it.
+        store
+            .upsert_messages(&[
+                written("missed", "user-ada", -30),
+                written("history", "user-ada", -3600),
+            ])
+            .unwrap();
+        report(&mut reporter, &hub, &store, &[]);
+        // A reaction made the engine store a message nobody had seen.
+        store
+            .upsert_messages(&[written("reacted", "user-ada", 5)])
+            .unwrap();
+        report(&mut reporter, &hub, &store, &["reacted"]);
+        report(&mut reporter, &hub, &store, &[]);
+        let expected = [("new", "newest"), ("late", "missed"), ("late", "reacted")]
+            .map(|(kind, id)| (kind, id.to_owned()));
+        assert_eq!(changes(&hub), expected);
+    }
+
+    #[test]
+    fn a_rescan_after_a_lag_finds_new_messages_edits_and_deletions() {
+        let store = seeded_store();
+        store
+            .upsert_messages(&[message("gone", "user-ada", &[])])
+            .unwrap();
+        let hub = hub_with(&store);
+        let mut reporter = seeded_reporter(&hub, &store);
+        store
+            .upsert_messages(&[
+                edited(&message("old", ME, &[]), 0),
+                deleted(&message("gone", "user-ada", &[])),
+                written("fresh", "user-ada", 0),
+            ])
+            .unwrap();
+        reporter.rescan(&store, &hub, Some(ME));
+        reporter.rescan(&store, &hub, Some(ME));
+        let mut found = changes(&hub);
+        found.sort();
+        let expected = [("deleted", "gone"), ("edited", "old"), ("new", "fresh")]
+            .map(|(kind, id)| (kind, id.to_owned()));
+        assert_eq!(found, expected);
+    }
+
+    #[test]
+    fn a_conversation_without_access_is_not_watched_and_starts_fresh_when_allowed_again() {
+        let store = seeded_store();
+        store
+            .upsert_messages(&[message("gone", "user-ada", &[])])
+            .unwrap();
+        let hub = hub_with(&store);
+        let mut reporter = seeded_reporter(&hub, &store);
+        hub.set_policy(AgentPolicy {
+            chats: Access::None,
+            ..enabled_policy()
+        });
+        store
+            .upsert_messages(&[
+                edited(&message("old", ME, &[]), 0),
+                deleted(&message("gone", "user-ada", &[])),
+            ])
+            .unwrap();
+        report(&mut reporter, &hub, &store, &[]);
+        assert!(!locked(&reporter.versions).knows(CONVERSATION));
+
+        hub.set_policy(enabled_policy());
+        run(seed_versions(&reporter.versions, &hub.policy(), &store));
+        report(&mut reporter, &hub, &store, &[]);
+        assert!(changes(&hub).is_empty());
     }
 
     #[test]

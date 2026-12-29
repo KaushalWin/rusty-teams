@@ -20,8 +20,8 @@ use store::Store;
 
 use crate::hub::{
     AbsenceChange, AgentHub, AppRequest, CallParticipantAction, CallParticipantRole, ChosenMeeting,
-    EventKind, ForwardedFrom, MeetingAnswer, MeetingEdit, MeetingForward, MeetingResponse,
-    ProposalMention, ReviewedChange, StatusChange, StatusChoice,
+    EventKind, ExtraEvent, ForwardedFrom, MeetingAnswer, MeetingEdit, MeetingForward,
+    MeetingResponse, ProposalMention, ReviewedChange, StatusChange, StatusChoice,
 };
 use crate::meetings::{
     CreateMeetingParams, FindAvailabilityParams, MAX_ATTENDEES, MEETINGS_DISABLED,
@@ -3763,13 +3763,19 @@ impl Commands {
                 known.join(", ")
             )));
         }
+        // Naming one of the extra events asks for it.
+        let include: Vec<ExtraEvent> = (asked.types.iter())
+            .filter_map(|name| serde_json::from_value(json!(name)).ok())
+            .collect();
         let seconds = asked.timeout_seconds.unwrap_or(MAX_WAIT_SECONDS);
         let deadline = tokio::time::Instant::now()
             + std::time::Duration::from_secs(seconds.min(MAX_WAIT_SECONDS));
         let mut since = asked.since.unwrap_or_else(|| self.hub.last_seq());
         loop {
             let left = deadline.saturating_duration_since(tokio::time::Instant::now());
-            let (events, next) = self.hub.wait_events(Some(since), left).await;
+            let (events, next) = (self.hub)
+                .wait_events_including(Some(since), left, &include)
+                .await;
             since = next;
             let items: Vec<Value> = events
                 .iter()
