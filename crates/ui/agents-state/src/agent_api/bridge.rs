@@ -215,6 +215,21 @@ impl StateWatch<u64> {
     }
 }
 
+impl StateWatch<MessageVersion> {
+    /// Teams sometimes lists messages without their marks, and with them again later: an edit that
+    /// is known stays known, or it would be reported again.
+    fn keep_edits(&self, conversation_id: &str, current: &mut HashMap<String, MessageVersion>) {
+        let Some(known) = self.states.get(conversation_id) else {
+            return;
+        };
+        for (message_id, now) in current {
+            if let Some(before) = known.get(message_id) {
+                now.edited_at = now.edited_at.max(before.edited_at);
+            }
+        }
+    }
+}
+
 impl<S> StateWatch<S> {
     fn replace(
         &mut self,
@@ -643,9 +658,10 @@ impl MessageReporter {
         }
         let (previous, current) = {
             let mut versions = locked(&self.versions);
-            let Some(current) = message_versions(store, conversation_id) else {
+            let Some(mut current) = message_versions(store, conversation_id) else {
                 return;
             };
+            versions.keep_edits(conversation_id, &mut current);
             let previous = versions.replace(conversation_id, current.clone());
             (previous, current)
         };
@@ -1066,6 +1082,54 @@ mod tests {
         let kinds: Vec<_> = changes(&hub).into_iter().map(|(kind, _)| kind).collect();
         assert_eq!(kinds, ["edited", "edited", "deleted"]);
         assert!(events(&hub).is_empty(), "nobody asked for them");
+    }
+
+    #[test]
+    fn a_listing_without_the_marks_repeats_and_hides_nothing() {
+        let store = seeded_store();
+        let hub = hub_with(&store);
+        let mut reporter = seeded_reporter(&hub, &store);
+        let old = message("old", ME, &[]);
+        let gone = message("gone", "user-ada", &[]);
+        let (old_edited, again) = (edited(&old, 0), edited(&old, 5));
+        let emptied = |record: &MessageRecord| MessageRecord {
+            body_html: String::new(),
+            ..record.clone()
+        };
+        let (gone, unmarked) = (emptied(&deleted(&gone)), emptied(&gone));
+        let first = [old_edited.clone(), gone.clone()];
+        let without_marks = [
+            MessageRecord {
+                edited_at: None,
+                ..old_edited.clone()
+            },
+            unmarked.clone(),
+        ];
+        for listed in [&first, &without_marks, &first] {
+            store.upsert_messages(listed).unwrap();
+            report(&mut reporter, &hub, &store, &[]);
+        }
+        let both = [("edited", "old".to_owned()), ("deleted", "gone".to_owned())];
+        let mut reported = changes(&hub);
+        reported.sort();
+        let mut expected = both.to_vec();
+        expected.sort();
+        assert_eq!(reported, expected);
+
+        store.upsert_messages(&[again]).unwrap();
+        report(&mut reporter, &hub, &store, &[]);
+        assert_eq!(changes(&hub).len(), 3);
+
+        // Also after a restart in between, and when the deletion comes without its mark.
+        store.upsert_messages(&without_marks).unwrap();
+        let restarted_hub = hub_with(&store);
+        let mut restarted = seeded_reporter(&restarted_hub, &store);
+        store.upsert_messages(&[gone]).unwrap();
+        report(&mut restarted, &restarted_hub, &store, &[]);
+        assert!(changes(&restarted_hub).is_empty());
+        store.upsert_messages(&[emptied(&old)]).unwrap();
+        report(&mut restarted, &restarted_hub, &store, &[]);
+        assert_eq!(changes(&restarted_hub), [("deleted", "old".to_owned())]);
     }
 
     #[test]
