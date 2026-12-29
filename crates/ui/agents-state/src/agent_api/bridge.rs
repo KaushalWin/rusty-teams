@@ -298,7 +298,7 @@ pub async fn seed_reaction_watch(
         return false;
     };
     seed_watch(watch, &policy, store, move |store, conversation_id| {
-        reaction_state(store, conversation_id, &my_user_id)
+        Some(reaction_state(store, conversation_id, &my_user_id))
     })
     .await;
     true
@@ -317,7 +317,7 @@ async fn seed_watch<S: Send + 'static>(
     watch: &Mutex<StateWatch<S>>,
     policy: &AgentPolicy,
     store: &Arc<Store>,
-    read: impl Fn(&Store, &str) -> HashMap<String, S> + Send + 'static,
+    read: impl Fn(&Store, &str) -> Option<HashMap<String, S>> + Send + 'static,
 ) {
     let wanted: Vec<String> = known_conversation_ids(store)
         .into_iter()
@@ -335,9 +335,9 @@ async fn seed_watch<S: Send + 'static>(
     let seeds = tokio::task::spawn_blocking(move || {
         fresh
             .into_iter()
-            .map(|conversation_id| {
-                let state = read(&store, &conversation_id);
-                (conversation_id, state)
+            .filter_map(|conversation_id| {
+                let state = read(&store, &conversation_id)?;
+                Some((conversation_id, state))
             })
             .collect::<Vec<_>>()
     })
@@ -526,12 +526,15 @@ fn preview_of(message: &MessageRecord) -> String {
         .collect()
 }
 
-fn message_versions(store: &Store, conversation_id: &str) -> HashMap<String, MessageVersion> {
-    store
+/// None when the store cannot be read: taken as empty, every message would look new afterwards.
+fn message_versions(
+    store: &Store,
+    conversation_id: &str,
+) -> Option<HashMap<String, MessageVersion>> {
+    let versions = store
         .message_versions(conversation_id, MESSAGE_WATCH_WINDOW)
-        .unwrap_or_default()
-        .into_iter()
-        .collect()
+        .ok()?;
+    Some(versions.into_iter().collect())
 }
 
 /// Tells the agents about the messages after `watermark` and moves it on. Returns the ids it
@@ -601,11 +604,20 @@ impl MessageReporter {
         }
     }
 
-    /// Compares every watched conversation, after changes went by unseen.
-    fn rescan(&mut self, store: &Store, hub: &AgentHub, my_id: Option<&str>) {
-        let known = locked(&self.versions).known();
-        for conversation_id in known {
-            self.conversation_changed(store, hub, &conversation_id, &HashSet::new(), my_id);
+    /// Compares every watched conversation, after changes went by unseen. `stored_late` has the
+    /// messages whose change was still to come.
+    fn rescan(
+        &mut self,
+        store: &Store,
+        hub: &AgentHub,
+        mut stored_late: HashMap<String, HashSet<String>>,
+        my_id: Option<&str>,
+    ) {
+        for conversation_id in locked(&self.versions).known() {
+            stored_late.entry(conversation_id).or_default();
+        }
+        for (conversation_id, late) in stored_late {
+            self.conversation_changed(store, hub, &conversation_id, &late, my_id);
         }
     }
 
@@ -631,7 +643,9 @@ impl MessageReporter {
         }
         let (previous, current) = {
             let mut versions = locked(&self.versions);
-            let current = message_versions(store, conversation_id);
+            let Some(current) = message_versions(store, conversation_id) else {
+                return;
+            };
             let previous = versions.replace(conversation_id, current.clone());
             (previous, current)
         };
@@ -812,8 +826,9 @@ pub fn spawn_message_bridge(engine: Arc<Engine>, hub: Arc<AgentHub>, source: Arc
                     };
                     let my_id = mcp::TeamsSource::me_id(source.as_ref());
                     let hub = hub.clone();
+                    let late = std::mem::take(&mut stored_late);
                     let rescanned = tokio::task::spawn_blocking(move || {
-                        reporter.rescan(&store, &hub, my_id.as_deref());
+                        reporter.rescan(&store, &hub, late, my_id.as_deref());
                         reporter
                     })
                     .await;
@@ -1119,12 +1134,24 @@ mod tests {
                 written("fresh", "user-ada", 0),
             ])
             .unwrap();
-        reporter.rescan(&store, &hub, Some(ME));
-        reporter.rescan(&store, &hub, Some(ME));
+        store
+            .upsert_messages(&[written("reacted", "user-ada", 5)])
+            .unwrap();
+        let late = HashMap::from([(
+            CONVERSATION.to_owned(),
+            HashSet::from(["reacted".to_owned()]),
+        )]);
+        reporter.rescan(&store, &hub, late, Some(ME));
+        reporter.rescan(&store, &hub, HashMap::new(), Some(ME));
         let mut found = changes(&hub);
         found.sort();
-        let expected = [("deleted", "gone"), ("edited", "old"), ("new", "fresh")]
-            .map(|(kind, id)| (kind, id.to_owned()));
+        let expected = [
+            ("deleted", "gone"),
+            ("edited", "old"),
+            ("late", "reacted"),
+            ("new", "fresh"),
+        ]
+        .map(|(kind, id)| (kind, id.to_owned()));
         assert_eq!(found, expected);
     }
 
