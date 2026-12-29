@@ -277,7 +277,7 @@ pub fn watch(app: &Entity<AppState>, cx: &mut App) {
         AppEvent::EngineReady | AppEvent::PersonalSessionChanged => session_ready(&app, cx),
         AppEvent::Call => expire_call_changes(&app, cx),
         AppEvent::Status => live_changed(&app, cx),
-        AppEvent::MissedUpdates { since, again } => read_missed(&app, *since, *again, cx),
+        AppEvent::MissedUpdates { since, quiet } => read_missed(&app, *since, *quiet, cx),
         AppEvent::Messages(chat_id) => personal_chat_changed(&app, chat_id, cx),
         AppEvent::Outbox {
             posted: Some(sent), ..
@@ -344,12 +344,12 @@ fn live_changed(app: &Entity<AppState>, cx: &mut App) {
 }
 
 /// Reads the messages that no live update told about, then tells the agents.
-fn read_missed(app: &Entity<AppState>, since: DateTime<Utc>, again: bool, cx: &mut App) {
+fn read_missed(app: &Entity<AppState>, since: DateTime<Utc>, quiet: bool, cx: &mut App) {
     let Some(api) = home_api(app, cx) else {
         return;
     };
     api.update(cx, |api, cx| {
-        let (read, since) = api.connection.read_started(since, again);
+        let (read, since) = api.connection.read_started(since, quiet);
         let (source, hub, store) = (api.source.clone(), api.hub.clone(), api.store.clone());
         let (reading, stop) = runtime::spawn_abortable(async move {
             let load = |ids| {

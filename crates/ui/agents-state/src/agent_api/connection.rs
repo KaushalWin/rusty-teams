@@ -34,7 +34,10 @@ impl ConnectionWatch {
     pub fn live_changed(&mut self, live: LiveState) -> bool {
         match live {
             LiveState::Live | LiveState::MessageLoss => {
-                self.up = true;
+                // A read that began while it was down does not show all that was missed.
+                if !std::mem::replace(&mut self.up, true) {
+                    self.read += 1;
+                }
                 false
             }
             LiveState::Reconnecting | LiveState::Failed => {
@@ -47,10 +50,10 @@ impl ConnectionWatch {
     }
 
     /// Returns the number of this read and since when it has to look: also for what a read before
-    /// it did not get. `again`: a second look for a loss that a read before it already ended.
-    pub fn read_started(&mut self, since: DateTime<Utc>, again: bool) -> (u64, DateTime<Utc>) {
+    /// it did not get. `quiet`: no new loss is known, so its end is no event by itself.
+    pub fn read_started(&mut self, since: DateTime<Utc>, quiet: bool) -> (u64, DateTime<Utc>) {
         self.read += 1;
-        self.untold |= !again;
+        self.untold |= !quiet;
         let since = self.since.map_or(since, |known| known.min(since));
         self.since = Some(since);
         (self.read, since)
@@ -168,6 +171,7 @@ mod tests {
         let (while_down, _) = watch.read_started(at(2), false);
         assert_eq!(watch.read_ended(while_down), None);
         watch.live_changed(LiveState::Live);
+        assert_eq!(watch.read_ended(while_down), None, "it began too early");
         let (second, since) = watch.read_started(at(3), false);
         assert_eq!(since, at(1), "what the first drop missed is still open");
         assert_eq!(watch.read_ended(first), None);
