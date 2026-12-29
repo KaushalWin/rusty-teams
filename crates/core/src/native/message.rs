@@ -105,6 +105,8 @@ pub(crate) fn graph_message_json(conversation_id: &str, native: &Value) -> Optio
     // Teams does not always send the mark of a deleted message, only what is left of it: nothing.
     let nothing_left = content.trim().is_empty()
         && attachments.is_empty()
+        && json_list(&properties["files"]).is_empty()
+        && json_list(&properties["cards"]).is_empty()
         && text(properties, &["subject"]).is_none_or(|subject| subject.trim().is_empty());
     if nothing_left {
         message["isDeleted"] = json!(true);
@@ -564,6 +566,8 @@ mod tests {
         let files =
             r#"[{"itemid": "f1", "fileName": "a.txt", "objectUrl": "https://example.com/a.txt"}]"#;
         assert!(!deleted("", json!({"files": files})));
+        let without_address = r#"[{"itemid": "f1", "fileName": "a.txt"}]"#;
+        assert!(!deleted("", json!({"files": without_address})));
         let call = graph_message(CHAT, &native("Event/Call", "", json!({})));
         assert!(call.is_none_or(|call| !call.is_deleted()));
     }
