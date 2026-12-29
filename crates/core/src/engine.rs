@@ -90,6 +90,8 @@ pub struct SidebarSummary {
     pub teams: usize,
     pub channels: usize,
     pub failed_teams: usize,
+    /// The read marks of all conversations were read, and with them when channels had their last post.
+    pub marks_read: bool,
 }
 
 #[derive(Debug, Clone, Default, PartialEq)]

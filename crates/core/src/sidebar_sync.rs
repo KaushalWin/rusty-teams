@@ -125,6 +125,7 @@ impl<R: Remote> SyncEngine<R> {
             teams: teams.teams,
             channels: teams.channels,
             failed_teams: teams.failed,
+            marks_read: steps.marks_read.load(Ordering::Relaxed),
         })
     }
 

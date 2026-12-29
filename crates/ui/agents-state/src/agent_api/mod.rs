@@ -99,6 +99,7 @@ pub struct AgentApi {
     personal_messages: bridge::MessageReporter,
     connection: connection::ConnectionWatch,
     last_live: LiveState,
+    reading_missed: Option<tokio::task::AbortHandle>,
 }
 
 /// The command wrote or removed a draft in the store of the home org.
@@ -251,6 +252,7 @@ pub fn init(store: Arc<Store>, demo: bool, cx: &mut App) {
         personal_messages: bridge::MessageReporter::from_now(),
         connection: connection::ConnectionWatch::default(),
         last_live: LiveState::Off,
+        reading_missed: None,
     });
     bridge::drain_ui_events(receiver, api.downgrade(), cx);
     api.update(cx, |api, cx| {
@@ -347,9 +349,9 @@ fn read_missed(app: &Entity<AppState>, since: DateTime<Utc>, cx: &mut App) {
         return;
     };
     api.update(cx, |api, cx| {
-        let read = api.connection.read_started();
+        let (read, since) = api.connection.read_started(since);
         let (source, hub, store) = (api.source.clone(), api.hub.clone(), api.store.clone());
-        let reading = runtime::spawn(async move {
+        let (reading, stop) = runtime::spawn_abortable(async move {
             let load = |ids| {
                 let source = source.clone();
                 async move {
@@ -359,6 +361,10 @@ fn read_missed(app: &Entity<AppState>, since: DateTime<Utc>, cx: &mut App) {
             };
             connection::read_missed(hub, store, since, &connection::RETRIES, load).await;
         });
+        // The new read looks for all that the one before it did.
+        if let Some(outdated) = api.reading_missed.replace(stop) {
+            outdated.abort();
+        }
         cx.spawn(async move |api, cx| {
             let _ = reading.await;
             api.update(cx, |api, _| {

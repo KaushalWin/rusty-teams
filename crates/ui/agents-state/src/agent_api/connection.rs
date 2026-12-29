@@ -23,6 +23,8 @@ pub struct ConnectionWatch {
     up: bool,
     /// Counts the reads of missed messages. A new read or a drop makes the ones before it outdated.
     read: u64,
+    /// Since when messages are missing that no read got yet.
+    since: Option<DateTime<Utc>>,
 }
 
 impl ConnectionWatch {
@@ -42,9 +44,13 @@ impl ConnectionWatch {
         }
     }
 
-    pub fn read_started(&mut self) -> u64 {
+    /// Returns the number of this read and since when it has to look: also for what a read before
+    /// it did not get.
+    pub fn read_started(&mut self, since: DateTime<Utc>) -> (u64, DateTime<Utc>) {
         self.read += 1;
-        self.read
+        let since = self.since.map_or(since, |known| known.min(since));
+        self.since = Some(since);
+        (self.read, since)
     }
 
     /// What the agents have to hear once this read is over. Nothing while the connection is down:
@@ -53,6 +59,7 @@ impl ConnectionWatch {
         if read != self.read || !self.up {
             return None;
         }
+        self.since = None;
         Some(if std::mem::take(&mut self.lost) {
             LiveConnection::Restored
         } else {
@@ -140,7 +147,7 @@ mod tests {
         assert!(!watch.live_changed(LiveState::Connecting));
         assert!(!watch.live_changed(LiveState::Failed));
         assert!(!watch.live_changed(LiveState::Live));
-        let read = watch.read_started();
+        let (read, _) = watch.read_started(at(1));
         assert_eq!(watch.read_ended(read), Some(LiveConnection::Restored));
         assert!(watch.live_changed(LiveState::Reconnecting), "a new drop");
     }
@@ -150,15 +157,17 @@ mod tests {
         let mut watch = ConnectionWatch::default();
         watch.live_changed(LiveState::Failed);
         watch.live_changed(LiveState::Live);
-        let first = watch.read_started();
+        let (first, _) = watch.read_started(at(1));
         assert!(!watch.live_changed(LiveState::Reconnecting));
         // The chat list read of the first connect can end after the second drop.
-        let while_down = watch.read_started();
+        let (while_down, _) = watch.read_started(at(2));
         assert_eq!(watch.read_ended(while_down), None);
         watch.live_changed(LiveState::Live);
-        let second = watch.read_started();
+        let (second, since) = watch.read_started(at(3));
+        assert_eq!(since, at(1), "what the first drop missed is still open");
         assert_eq!(watch.read_ended(first), None);
         assert_eq!(watch.read_ended(second), Some(LiveConnection::Restored));
+        assert_eq!(watch.read_started(at(9)).1, at(9));
     }
 
     #[test]
@@ -166,7 +175,7 @@ mod tests {
         let mut watch = ConnectionWatch::default();
         for _ in 0..2 {
             assert!(!watch.live_changed(LiveState::MessageLoss));
-            let read = watch.read_started();
+            let (read, _) = watch.read_started(at(1));
             assert_eq!(watch.read_ended(read), Some(LiveConnection::MessagesMissed));
         }
     }

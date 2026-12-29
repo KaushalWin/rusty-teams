@@ -1138,6 +1138,7 @@ async fn refresh_loop(
     let mut folder_login = FolderLogin::default();
     let mut clock = SyncClock::default();
     let mut pending_resync: Option<Resync> = None;
+    let mut looks_again = false;
     loop {
         let resync = if let Some(resync) = pending_resync.take() {
             resync
@@ -1166,14 +1167,18 @@ async fn refresh_loop(
         let started = Instant::now();
         // Before the read: a live connect from here on may come after the chat list snapshot.
         first_read_started.store(true, Ordering::SeqCst);
-        // Before the read as well: only a list read after the connect shows all that was missed.
-        let missed_since = missed.take();
+        // Before the read as well: only a list read after the connect shows all that was missed, and
+        // only a full one knows the channels.
+        let missed_since = match resync {
+            Resync::Full => missed.take(),
+            Resync::Chats => None,
+        };
         let read = match resync {
             Resync::Full => engine.refresh_sidebar().await,
             Resync::Chats => engine.refresh_recent_sidebar().await,
         };
         match read {
-            Ok(_) => {
+            Ok(summary) => {
                 // Only a live start waiting out its backoff hears this; nothing is kept for later.
                 if std::mem::take(&mut sync_failing) {
                     network_back.notify_waiters();
@@ -1210,6 +1215,13 @@ async fn refresh_loop(
                 });
                 if let Some(since) = missed_since {
                     let _ = events.send(BackendEvent::MissedUpdates(since));
+                    // Without the marks the channels are not known: look once more, not for good.
+                    if !summary.marks_read && !std::mem::replace(&mut looks_again, true) {
+                        missed.note(since);
+                    }
+                }
+                if summary.marks_read {
+                    looks_again = false;
                 }
                 if resync == Resync::Chats {
                     clock.record(resync, started, true, false);

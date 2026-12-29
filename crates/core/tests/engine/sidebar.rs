@@ -141,13 +141,13 @@ async fn refresh_sidebar_marks_muted_chats_and_keeps_flags_when_the_lookup_fails
         .unwrap()
         .push((CHAT.to_owned(), true));
     let engine = engine_with(&fake, SyncConfig::default());
-    engine.refresh_sidebar().await.unwrap();
+    assert!(engine.refresh_sidebar().await.unwrap().marks_read);
     assert!(engine.sidebar().unwrap().chats[0].muted);
 
     *fake.muted_fails.lock().unwrap() = true;
     fake.muted_states.lock().unwrap().clear();
     let mut events = engine.subscribe();
-    engine.refresh_sidebar().await.unwrap();
+    assert!(!engine.refresh_sidebar().await.unwrap().marks_read);
     assert!(engine.sidebar().unwrap().chats[0].muted);
     let mut reported = false;
     while let Ok(event) = events.try_recv() {
