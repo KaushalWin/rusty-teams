@@ -5,21 +5,22 @@ use std::sync::Arc;
 use std::time::Duration;
 
 use chrono::{DateTime, TimeDelta, Utc};
-use mcp::{AgentHub, AgentPolicy, ConversationKind, LiveConnection, TeamsSource};
+use mcp::{AgentHub, AgentPolicy, ConversationKind, LiveConnection};
 use store::Store;
 
 use crate::backend::LiveState;
 
-/// A dead connection is noticed only after a while.
-const NOTICED_AFTER: TimeDelta = TimeDelta::minutes(5);
-const CHANNELS_TO_READ: usize = 20;
+/// The clocks here and at Teams differ, and a push can be lost shortly before the drop.
+const MARGIN: TimeDelta = TimeDelta::minutes(5);
 /// The network often fails right after it came back.
-const RETRIES: [Duration; 2] = [Duration::from_secs(5), Duration::from_secs(30)];
+pub const RETRIES: [Duration; 2] = [Duration::from_secs(5), Duration::from_secs(30)];
 
 #[derive(Default)]
 pub struct ConnectionWatch {
     /// The agents were told that it is lost, and not yet that it is back.
     lost: bool,
+    /// The connection works, whether or not the missed messages were read.
+    up: bool,
     /// Counts the reads of missed messages. A new read or a drop makes the ones before it outdated.
     read: u64,
 }
@@ -27,11 +28,18 @@ pub struct ConnectionWatch {
 impl ConnectionWatch {
     /// Whether the agents have to hear that the connection is lost.
     pub fn live_changed(&mut self, live: LiveState) -> bool {
-        if !matches!(live, LiveState::Reconnecting | LiveState::Failed) {
-            return false;
+        match live {
+            LiveState::Live | LiveState::MessageLoss => {
+                self.up = true;
+                false
+            }
+            LiveState::Reconnecting | LiveState::Failed => {
+                self.up = false;
+                self.read += 1;
+                !std::mem::replace(&mut self.lost, true)
+            }
+            LiveState::Off | LiveState::Connecting => false,
         }
-        self.read += 1;
-        !std::mem::replace(&mut self.lost, true)
     }
 
     pub fn read_started(&mut self) -> u64 {
@@ -39,9 +47,10 @@ impl ConnectionWatch {
         self.read
     }
 
-    /// What the agents have to hear once this read is over.
+    /// What the agents have to hear once this read is over. Nothing while the connection is down:
+    /// the next connect asks for another read.
     pub fn read_ended(&mut self, read: u64) -> Option<LiveConnection> {
-        if read != self.read {
+        if read != self.read || !self.up {
             return None;
         }
         Some(if std::mem::take(&mut self.lost) {
@@ -52,77 +61,69 @@ impl ConnectionWatch {
     }
 }
 
-/// A conversation that still fails after the retries does not hold back the others or the event.
-pub async fn read_missed(
-    source: Arc<impl TeamsSource + 'static>,
+/// `read` loads the newest messages of these conversations and says whether all of it worked. One
+/// that still fails after the retries does not hold back the others or the event.
+pub async fn read_missed<R: Future<Output = bool>>(
     hub: Arc<AgentHub>,
     store: Arc<Store>,
     since: DateTime<Utc>,
+    retries: &[Duration],
+    read: impl Fn(Vec<String>) -> R,
 ) {
-    let mut retries = RETRIES.into_iter();
+    let mut retries = retries.iter();
     loop {
         // Again on a retry: what was read is left out, and the user can have changed the access.
         let (hub, store) = (hub.clone(), store.clone());
         let wanted = tokio::task::spawn_blocking(move || {
             conversations_to_read(&store, &hub.policy(), since)
         });
-        let read = source.refresh_recent(wanted.await.unwrap_or_default());
-        if read.await.is_ok() {
+        let wanted = wanted.await.unwrap_or_default();
+        if wanted.is_empty() || read(wanted).await {
             return;
         }
         let Some(wait) = retries.next() else {
             return;
         };
-        tokio::time::sleep(wait).await;
+        tokio::time::sleep(*wait).await;
     }
 }
 
-/// The allowed conversations that may have messages the app has not read: chats whose last message
-/// in the chat list is newer than the stored ones, and the channels used last, which have no such
-/// list.
-pub fn conversations_to_read(
-    store: &Store,
-    policy: &AgentPolicy,
-    since: DateTime<Utc>,
-) -> Vec<String> {
-    let since = since - NOTICED_AFTER;
-    let newest = |conversation_id: &str| {
-        let messages = store.messages(conversation_id, None, 1).ok()?;
-        messages.first().map(|message| message.created_at)
-    };
+/// The allowed conversations with a newer message than the stored ones, by the list just read.
+fn conversations_to_read(store: &Store, policy: &AgentPolicy, since: DateTime<Utc>) -> Vec<String> {
+    let since = since - MARGIN;
     let chats = store.recent_chats(usize::MAX >> 1).unwrap_or_default();
-    let mut wanted: Vec<String> = chats
-        .into_iter()
-        .filter(|chat| chat.last_message_at.is_some_and(|last| last > since))
-        .filter(|chat| {
-            let kind = if chat.kind.eq_ignore_ascii_case("meeting") {
-                ConversationKind::Meeting
-            } else {
-                ConversationKind::Chat
-            };
-            policy.can_read(kind, &chat.id)
+    let chats = chats.into_iter().map(|chat| {
+        let kind = if chat.kind.eq_ignore_ascii_case("meeting") {
+            ConversationKind::Meeting
+        } else {
+            ConversationKind::Chat
+        };
+        (kind, chat.id, chat.last_message_at)
+    });
+    let sidebar = store.sidebar().unwrap_or_default();
+    let channels = sidebar.channels_once().map(|(_, channel)| {
+        let id = channel.id.clone();
+        (ConversationKind::Channel, id, channel.last_message_at)
+    });
+    chats
+        .chain(channels)
+        .filter(|(kind, id, last)| {
+            last.is_some_and(|last| last > since) && policy.can_read(*kind, id)
         })
-        .filter(|chat| chat.last_message_at > newest(&chat.id))
-        .map(|chat| chat.id)
-        .collect();
-    let teams = store.sidebar().map(|sidebar| sidebar.teams);
-    let mut channels: Vec<(DateTime<Utc>, String)> = teams
-        .unwrap_or_default()
-        .into_iter()
-        .flat_map(|team| team.channels)
-        .filter(|channel| policy.can_read(ConversationKind::Channel, &channel.id))
-        .filter_map(|channel| Some((newest(&channel.id)?, channel.id)))
-        .collect();
-    channels.sort_by(|left, right| right.cmp(left));
-    channels.truncate(CHANNELS_TO_READ);
-    wanted.extend(channels.into_iter().map(|(_, id)| id));
-    wanted
+        .filter(|(_, id, last)| {
+            let newest = store.messages(id, None, 1).unwrap_or_default();
+            *last > newest.first().map(|message| message.created_at)
+        })
+        .map(|(_, id, _)| id)
+        .collect()
 }
 
 #[cfg(test)]
 mod tests {
+    use std::cell::Cell;
+
     use mcp::Access;
-    use store::{ChatRecord, MessageRecord};
+    use store::{ChannelRecord, ChatRecord, MessageRecord, TeamRecord};
 
     use super::*;
 
@@ -148,8 +149,13 @@ mod tests {
     fn only_the_read_after_the_last_drop_ends_it() {
         let mut watch = ConnectionWatch::default();
         watch.live_changed(LiveState::Failed);
+        watch.live_changed(LiveState::Live);
         let first = watch.read_started();
         assert!(!watch.live_changed(LiveState::Reconnecting));
+        // The chat list read of the first connect can end after the second drop.
+        let while_down = watch.read_started();
+        assert_eq!(watch.read_ended(while_down), None);
+        watch.live_changed(LiveState::Live);
         let second = watch.read_started();
         assert_eq!(watch.read_ended(first), None);
         assert_eq!(watch.read_ended(second), Some(LiveConnection::Restored));
@@ -163,6 +169,43 @@ mod tests {
             let read = watch.read_started();
             assert_eq!(watch.read_ended(read), Some(LiveConnection::MessagesMissed));
         }
+    }
+
+    #[test]
+    fn a_failed_read_is_tried_again() {
+        let store = Arc::new(Store::open_in_memory().unwrap());
+        store
+            .upsert_chats(&[ChatRecord {
+                id: "missed".to_owned(),
+                last_message_at: Some(at(1)),
+                ..ChatRecord::default()
+            }])
+            .unwrap();
+        let policy = AgentPolicy {
+            enabled: true,
+            chats: Access::All,
+            ..AgentPolicy::default()
+        };
+        let (ui, _receiver) = tokio::sync::mpsc::unbounded_channel();
+        let hub = AgentHub::new(store.clone(), policy, ui);
+        let reads = |failures: usize| {
+            let count = Cell::new(0);
+            crate::runtime::handle().block_on(read_missed(
+                hub.clone(),
+                store.clone(),
+                at(0),
+                &[Duration::ZERO; 2],
+                |ids| {
+                    assert_eq!(ids, ["missed"]);
+                    count.set(count.get() + 1);
+                    std::future::ready(count.get() > failures)
+                },
+            ));
+            count.get()
+        };
+        assert_eq!(reads(0), 1);
+        assert_eq!(reads(1), 2);
+        assert_eq!(reads(9), 3);
     }
 
     #[test]
@@ -202,5 +245,28 @@ mod tests {
             ..AgentPolicy::default()
         };
         assert_eq!(conversations_to_read(&store, &policy, at(60)), ["missed"]);
+
+        let team = TeamRecord {
+            id: "team".to_owned(),
+            name: "Team".to_owned(),
+        };
+        let channel = |id: &str| ChannelRecord {
+            id: id.to_owned(),
+            team_id: "team".to_owned(),
+            name: id.to_owned(),
+            membership_type: None,
+            last_message_at: Some(at(61)),
+            unread: false,
+        };
+        store.upsert_teams(&[team]).unwrap();
+        store
+            .upsert_channels(&[channel("posts"), channel("other")])
+            .unwrap();
+        let policy = AgentPolicy {
+            channels: Access::Selected(["posts".to_owned()].into()),
+            ..policy
+        };
+        let wanted = conversations_to_read(&store, &policy, at(60));
+        assert_eq!(wanted, ["missed", "posts"]);
     }
 }

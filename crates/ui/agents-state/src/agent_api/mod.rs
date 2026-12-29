@@ -349,7 +349,16 @@ fn read_missed(app: &Entity<AppState>, since: DateTime<Utc>, cx: &mut App) {
     api.update(cx, |api, cx| {
         let read = api.connection.read_started();
         let (source, hub, store) = (api.source.clone(), api.hub.clone(), api.store.clone());
-        let reading = runtime::spawn(connection::read_missed(source, hub, store, since));
+        let reading = runtime::spawn(async move {
+            let load = |ids| {
+                let source = source.clone();
+                async move {
+                    let read = mcp::TeamsSource::refresh_recent(source.as_ref(), ids);
+                    read.await.is_ok()
+                }
+            };
+            connection::read_missed(hub, store, since, &connection::RETRIES, load).await;
+        });
         cx.spawn(async move |api, cx| {
             let _ = reading.await;
             api.update(cx, |api, _| {

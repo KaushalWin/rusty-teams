@@ -1491,6 +1491,7 @@ impl ConversationView {
             | AppEvent::MediaViewer { .. }
             | AppEvent::StatusMessage
             | AppEvent::SyncProgress
+            | AppEvent::MissedUpdates(_)
             | AppEvent::Calendar(_)
             | AppEvent::ShowCalendar { .. }
             | AppEvent::DeviceSettings(_)

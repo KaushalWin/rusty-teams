@@ -1445,6 +1445,9 @@ async fn realtime_loop(
                         proven = true;
                         failed_starts = 0;
                     }
+                    if !matches!(event, RealtimeEvent::Status(_)) {
+                        gap.pushed(Utc::now());
+                    }
                     match event {
                         RealtimeEvent::Message(message) => {
                             live.store(true, Ordering::SeqCst);
@@ -1499,7 +1502,7 @@ async fn realtime_loop(
                             let read_started = first_read_started.load(Ordering::SeqCst);
                             if let Some(resync) = gap.resync_after(status.kind, read_started) {
                                 if resync == Resync::Full {
-                                    missed.note(gap.since.take().unwrap_or_else(Utc::now));
+                                    missed.note(gap.take_since());
                                 }
                                 let _ = nudge.send(resync);
                             }
@@ -1729,6 +1732,9 @@ fn live_after(kind: StatusKind, live: bool) -> bool {
 struct LiveGap {
     open: bool,
     connected: bool,
+    /// When the last push arrived. A drop is noticed only later, after a sleep hours later.
+    last_push: Option<DateTime<Utc>>,
+    /// When the last push before the gap arrived.
     since: Option<DateTime<Utc>>,
 }
 
@@ -1755,9 +1761,21 @@ impl MissedSince {
 }
 
 impl LiveGap {
+    fn pushed(&mut self, at: DateTime<Utc>) {
+        self.last_push = Some(at);
+    }
+
+    /// Since when pushes were missed, for the read that a connect or a message loss asks for.
+    fn take_since(&mut self) -> DateTime<Utc> {
+        let since = self.since.take().or(self.last_push);
+        since.unwrap_or_else(Utc::now)
+    }
+
     fn lost(&mut self) {
         self.open = true;
-        self.since.get_or_insert_with(Utc::now);
+        let last_push = self.last_push;
+        self.since
+            .get_or_insert_with(|| last_push.unwrap_or_else(Utc::now));
     }
 
     /// The resync this status asks for: a full one after a connect that follows a loss, or a
@@ -2324,11 +2342,15 @@ mod tests {
         assert_eq!(missed.take(), Some(at(10)));
         assert_eq!(missed.take(), None);
 
+        // The drop is noticed long after the last push, and again while it lasts.
         let mut gap = LiveGap::default();
+        gap.pushed(at(40));
         gap.lost();
-        let since = gap.since;
         gap.lost();
-        assert!(since.is_some() && gap.since == since);
+        assert_eq!(gap.take_since(), at(40));
+        // A message loss comes without a drop.
+        gap.pushed(at(50));
+        assert_eq!(gap.take_since(), at(50));
     }
 
     #[test]
