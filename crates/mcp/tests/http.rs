@@ -4585,11 +4585,75 @@ async fn the_command_watches_the_conversations_and_kinds_it_asked_for() {
     )
     .await;
     assert_eq!(other["items"], json!([]));
-    assert_eq!(other["since"], seen["since"]);
+    assert!(other["since"].is_string());
     let asked = watch(json!([]), json!([HIDDEN_CHAT]));
     assert_eq!(command(&harness, "event/wait", asked).await.0, 404);
     let asked = watch(json!(["nonsense"]), json!([]));
     assert_eq!(command(&harness, "event/wait", asked).await.0, 400);
+}
+
+#[tokio::test]
+async fn a_watch_goes_on_from_the_cursor_of_an_event() {
+    let harness = Harness::start(true).await;
+    let from = |since: &Value| json!({"since": since, "timeout_seconds": 0});
+    let (_, start) = command(&harness, "event/wait", from(&Value::Null)).await;
+    for _ in 0..3 {
+        harness.hub.user_typing(ALLOWED_CHAT);
+    }
+    let (_, all) = command(&harness, "event/wait", from(&start["since"])).await;
+    let items = all["items"].as_array().unwrap();
+    assert_eq!(items.len(), 3);
+    let (_, rest) = command(&harness, "event/wait", from(&items[0]["cursor"])).await;
+    assert_eq!(rest["items"].as_array().unwrap().len(), 2);
+    let (_, none) = command(&harness, "event/wait", from(&items[2]["cursor"])).await;
+    assert_eq!(none["items"], json!([]));
+    let (status, _) = command(&harness, "event/wait", from(&json!("nonsense"))).await;
+    assert_eq!(status, 400);
+}
+
+#[tokio::test]
+async fn a_watch_says_when_events_are_gone() {
+    let before = Harness::start(true).await;
+    let from = |since: &Value| json!({"since": since, "timeout_seconds": 5});
+    let now = json!({"timeout_seconds": 0});
+    let (_, old) = command(&before, "event/wait", now.clone()).await;
+
+    // Another run of the app: what happened in it so far comes after the mark.
+    let harness = Harness::start(true).await;
+    harness.hub.user_typing(ALLOWED_CHAT);
+    let (_, answer) = command(&harness, "event/wait", from(&old["since"])).await;
+    let items = answer["items"].as_array().unwrap();
+    assert_eq!(items[0]["type"], "events_missing");
+    assert_eq!(items[1]["type"], "user_typing");
+    let (_, again) = command(&harness, "event/wait", from(&items[0]["cursor"])).await;
+    assert_eq!(again["items"][0]["type"], "user_typing", "said only once");
+
+    // More than the app keeps.
+    let (_, start) = command(&harness, "event/wait", now).await;
+    for _ in 0..1001 {
+        harness.hub.user_typing(ALLOWED_CHAT);
+    }
+    let (_, answer) = command(&harness, "event/wait", from(&start["since"])).await;
+    let items = answer["items"].as_array().unwrap();
+    assert_eq!(items[0]["type"], "events_missing");
+    assert_eq!(items.len(), 1001);
+}
+
+#[tokio::test]
+async fn waiting_from_a_position_that_is_gone_says_so_at_once() {
+    let harness = Harness::start(true).await;
+    let client = harness.client().await;
+    let ask = |since: u64| json!({"timeout_seconds": 5, "since": since});
+    let known = json_of(
+        &call(&client, "wait_for_event", json!({"timeout_seconds": 1}))
+            .await
+            .1,
+    );
+    assert!(known["run"].is_string());
+    assert!(known["events_missing"].is_null());
+    let gone = json_of(&call(&client, "wait_for_event", ask(9_999)).await.1);
+    assert_eq!(gone["events_missing"], true);
+    assert_eq!(gone["run"], known["run"]);
 }
 
 #[tokio::test]

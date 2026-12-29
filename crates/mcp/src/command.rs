@@ -18,6 +18,7 @@ use serde::de::DeserializeOwned;
 use serde_json::{Value, json};
 use store::Store;
 
+use crate::events::{cursor_from_seq, parse_cursor};
 use crate::hub::{
     AbsenceChange, AgentHub, AppRequest, CallParticipantAction, CallParticipantRole, ChosenMeeting,
     EventKind, ExtraEvent, ForwardedFrom, MeetingAnswer, MeetingEdit, MeetingForward,
@@ -998,8 +999,8 @@ struct TranscriptAsked {
 
 #[derive(Debug, Deserialize)]
 struct EventsAsked {
-    /// Where the last answer ended. Without it, everything from now on.
-    since: Option<u64>,
+    /// A cursor of an event or of the last answer. Without it, everything from now on.
+    since: Option<String>,
     #[serde(default)]
     conversations: Vec<String>,
     #[serde(default)]
@@ -1013,6 +1014,9 @@ struct WaitAsked {
     since: u64,
     timeout_seconds: Option<u64>,
 }
+
+/// Stands where events are gone, because the app was restarted or too much happened.
+const EVENTS_MISSING: &str = "events_missing";
 
 fn is_own_folder(kind: &str) -> bool {
     let kind = kind.to_ascii_lowercase();
@@ -3745,6 +3749,7 @@ impl Commands {
     }
 
     /// What happens in the allowed conversations. No `items` when nothing did until the timeout.
+    /// When events after `since` are gone, the first item says so and the answer comes at once.
     async fn events(&self, asked: EventsAsked) -> Answer {
         if !asked.conversations.is_empty() {
             let store = self.store()?;
@@ -3767,17 +3772,36 @@ impl Commands {
         let include: Vec<ExtraEvent> = (asked.types.iter())
             .filter_map(|name| serde_json::from_value(json!(name)).ok())
             .collect();
-        let seconds = asked.timeout_seconds.unwrap_or(MAX_WAIT_SECONDS);
+        let epoch = self.hub.events_epoch();
+        let (mut since, gone) = match &asked.since {
+            None => (self.hub.last_seq(), false),
+            Some(cursor) => match parse_cursor(epoch, cursor) {
+                Ok(Some(seq)) => (seq, self.hub.events_gone(seq)),
+                // From before the app started: all that happened since then is new.
+                Ok(None) => (0, true),
+                Err(()) => return Err(Failure::argument("this is no cursor of event watch")),
+            },
+        };
+        let missing = gone.then(|| {
+            json!({
+                "type": EVENTS_MISSING,
+                "time": timestamp(Utc::now()),
+                "cursor": cursor_from_seq(epoch, since),
+            })
+        });
+        let seconds = match gone {
+            true => 0,
+            false => asked.timeout_seconds.unwrap_or(MAX_WAIT_SECONDS),
+        };
         let deadline = tokio::time::Instant::now()
             + std::time::Duration::from_secs(seconds.min(MAX_WAIT_SECONDS));
-        let mut since = asked.since.unwrap_or_else(|| self.hub.last_seq());
         loop {
             let left = deadline.saturating_duration_since(tokio::time::Instant::now());
             let (events, next) = (self.hub)
                 .wait_events_including(Some(since), left, &include)
                 .await;
             since = next;
-            let items: Vec<Value> = events
+            let items = events
                 .iter()
                 .filter(|event| {
                     asked.conversations.is_empty()
@@ -3794,12 +3818,13 @@ impl Commands {
                         return None;
                     }
                     item["time"] = json!(timestamp(event.at));
+                    item["cursor"] = json!(cursor_from_seq(epoch, event.seq));
                     item.as_object_mut()?.remove("seq");
                     Some(item)
-                })
-                .collect();
+                });
+            let items: Vec<Value> = missing.iter().cloned().chain(items).collect();
             if !items.is_empty() || tokio::time::Instant::now() >= deadline {
-                return Ok(json!({"items": items, "since": since}));
+                return Ok(json!({"items": items, "since": cursor_from_seq(epoch, since)}));
             }
         }
     }

@@ -1,0 +1,24 @@
+---
+status: proposed
+date: 2026-12-29
+superseded-by:
+---
+
+# ADR 0131: `event watch` goes on from a cursor and can end after an event
+
+## Context
+
+An agent that runs commands is woken when a command ends. `event watch` never ends, so such an agent needs a program of its own around it. It also always starts at now: what happened while the agent was busy is lost, and nothing says so. `wait_for_event` can go on from a number, but an agent cannot tell that the number is from before a restart of the app.
+
+## Decision
+
+- Each event of `event watch` has a `cursor`, and `--since CURSOR` goes on after it. These are the cursors of the MCP Events poll: they name the run of the app and do not show how many events were left out.
+- When events after the cursor are gone, because the app was restarted or more than 1000 came, the first event is `events_missing`. Then come all events the app still has. The messages since a time are in the store already (`message list --since`), so the events themselves are not stored.
+- `--once` ends the watch after the first event, `--quiet SECONDS` waits until nothing more came for that long. Only events the watch asked for count, so another busy chat does not hold it back.
+- A watch whose connection breaks asks once more. An app that was closed is then exit code 3, as for every other command.
+- `wait_for_event` also returns `run`, which changes with a restart, and `events_missing` when its number is unknown or too old.
+
+## Consequences
+
+- An agent can wait with the command alone: watch once, act, watch again from the last cursor.
+- After a restart it has to list messages itself. Edits, deletions and reactions from before the restart are not listed.
