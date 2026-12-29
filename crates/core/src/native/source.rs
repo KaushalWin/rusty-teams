@@ -12,8 +12,8 @@ use store::Store;
 
 use super::chat::{
     NativeMember, ORGID_PREFIX, aggregator_members, chat_type, graph_chat,
-    graph_chat_from_aggregator, graph_member, is_team_thread, one_on_one_ids, thread_bots,
-    thread_members,
+    graph_chat_from_aggregator, graph_member, is_team_thread, one_on_one_ids, sorted_by,
+    thread_bots, thread_members,
 };
 use super::message::graph_message;
 use crate::error::{Error, Result};
@@ -140,6 +140,8 @@ impl<'a> NativeChats<'a> {
         Ok(ChatsPage {
             items,
             next_link: page.next_url,
+            // Of all rows: a page can end with channels, or have nothing else.
+            sorted_down_to: page.conversations.last().and_then(sorted_by),
         })
     }
 

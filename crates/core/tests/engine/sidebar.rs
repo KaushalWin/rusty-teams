@@ -151,7 +151,6 @@ async fn a_listing_reads_on_while_a_page_ends_with_newer_changes() {
     let fake = Arc::new(Fake::default());
     let changed = |id: &str, minute: i64| graph::Chat {
         last_change_date_time: Some(base() + Duration::minutes(minute)),
-        sorted_by_date_time: Some(base() + Duration::minutes(minute)),
         ..chat(id, Some("Planning"), 5, 5, ME, false)
     };
     let ids = ["19:a@thread.v2", "19:b@thread.v2", "19:c@thread.v2"];
