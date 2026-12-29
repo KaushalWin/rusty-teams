@@ -4637,6 +4637,17 @@ async fn a_watch_says_when_events_are_gone() {
     let items = answer["items"].as_array().unwrap();
     assert_eq!(items[0]["type"], "events_missing");
     assert_eq!(items.len(), 1001);
+
+    // None of those left is of this type: the watch can go on from the mark all the same.
+    let of_type =
+        |since: &Value| json!({"since": since, "types": ["new_message"], "timeout_seconds": 0});
+    let (_, answer) = command(&harness, "event/wait", of_type(&start["since"])).await;
+    let items = answer["items"].as_array().unwrap();
+    assert_eq!(items.len(), 1);
+    assert_eq!(items[0]["type"], "events_missing");
+    harness.hub.user_typing(ALLOWED_CHAT);
+    let (_, again) = command(&harness, "event/wait", of_type(&items[0]["cursor"])).await;
+    assert_eq!(again["items"], json!([]));
 }
 
 #[tokio::test]
@@ -4654,6 +4665,16 @@ async fn waiting_from_a_position_that_is_gone_says_so_at_once() {
     let gone = json_of(&call(&client, "wait_for_event", ask(9_999)).await.1);
     assert_eq!(gone["events_missing"], true);
     assert_eq!(gone["run"], known["run"]);
+
+    // Also with quiet_seconds the next call can go on from a known position.
+    for _ in 0..1002 {
+        harness.hub.user_typing(ALLOWED_CHAT);
+    }
+    let ask = json!({"timeout_seconds": 5, "since": 0, "quiet_seconds": 4});
+    let gone = json_of(&call(&client, "wait_for_event", ask).await.1);
+    assert_eq!(gone["events_missing"], true);
+    assert_eq!(gone["events"].as_array().unwrap().len(), 1000);
+    assert!(gone["next"].as_u64().unwrap() >= 1002);
 }
 
 #[tokio::test]

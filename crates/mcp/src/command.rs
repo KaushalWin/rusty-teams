@@ -3782,13 +3782,6 @@ impl Commands {
                 Err(()) => return Err(Failure::argument("this is no cursor of event watch")),
             },
         };
-        let missing = gone.then(|| {
-            json!({
-                "type": EVENTS_MISSING,
-                "time": timestamp(Utc::now()),
-                "cursor": cursor_from_seq(epoch, since),
-            })
-        });
         let seconds = match gone {
             true => 0,
             false => asked.timeout_seconds.unwrap_or(MAX_WAIT_SECONDS),
@@ -3801,7 +3794,8 @@ impl Commands {
                 .wait_events_including(Some(since), left, &include)
                 .await;
             since = next;
-            let items = events
+            let mut first = None;
+            let mut items: Vec<Value> = events
                 .iter()
                 .filter(|event| {
                     asked.conversations.is_empty()
@@ -3820,9 +3814,20 @@ impl Commands {
                     item["time"] = json!(timestamp(event.at));
                     item["cursor"] = json!(cursor_from_seq(epoch, event.seq));
                     item.as_object_mut()?.remove("seq");
+                    first.get_or_insert(event.seq);
                     Some(item)
+                })
+                .collect();
+            if gone {
+                // Going on from here must not find the same events missing again.
+                let known = first.map_or(next, |seq| seq - 1);
+                let missing = json!({
+                    "type": EVENTS_MISSING,
+                    "time": timestamp(Utc::now()),
+                    "cursor": cursor_from_seq(epoch, known),
                 });
-            let items: Vec<Value> = missing.iter().cloned().chain(items).collect();
+                items.insert(0, missing);
+            }
             if !items.is_empty() || tokio::time::Instant::now() >= deadline {
                 return Ok(json!({"items": items, "since": cursor_from_seq(epoch, since)}));
             }

@@ -60,6 +60,17 @@ impl Client {
         })
     }
 
+    #[cfg(test)]
+    pub fn at(endpoint: String) -> Client {
+        Client {
+            http: reqwest::Client::builder().no_proxy().build().unwrap(),
+            endpoint,
+            token: "test".to_owned(),
+            offline: false,
+            allow_offline: false,
+        }
+    }
+
     pub async fn ask(&self, noun: &str, verb: &str, asked: &Value) -> Result<Value, Failure> {
         if self.offline {
             return crate::offline::ask(noun, verb, asked).await;
