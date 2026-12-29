@@ -1197,7 +1197,12 @@ pub struct AgentHub {
     /// Whether the app read the chat list since it started. Before that it does not know what was
     /// written while it was closed.
     chat_list_read: tokio::sync::watch::Sender<bool>,
+    started: Instant,
 }
+
+/// How long after the start somebody waits for the first chat list. Without a network it may never
+/// come, and the stored messages must not be held back each time.
+const FIRST_LIST_LIMIT: Duration = Duration::from_secs(30);
 
 impl AgentHub {
     pub fn new(store: Arc<Store>, policy: AgentPolicy, ui: UnboundedSender<UiEvent>) -> Arc<Self> {
@@ -1216,6 +1221,7 @@ impl AgentHub {
             sign_in_needed: std::sync::atomic::AtomicBool::new(false),
             epoch: uuid::Uuid::new_v4().simple().to_string(),
             chat_list_read: tokio::sync::watch::Sender::new(false),
+            started: Instant::now(),
         })
     }
 
@@ -1223,8 +1229,10 @@ impl AgentHub {
         self.chat_list_read.send_replace(true);
     }
 
-    /// Waits until the chat list was read once. False when that takes longer than `limit`.
+    /// Waits until the chat list was read once. False when that takes longer than `limit`, or when
+    /// it did not work soon after the start.
     pub(crate) async fn chat_list_ready(&self, limit: Duration) -> bool {
+        let limit = limit.min(FIRST_LIST_LIMIT.saturating_sub(self.started.elapsed()));
         let mut read = self.chat_list_read.subscribe();
         let ready = tokio::time::timeout(limit, read.wait_for(|read| *read)).await;
         matches!(ready, Ok(Ok(_)))

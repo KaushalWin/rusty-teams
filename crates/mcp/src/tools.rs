@@ -23,6 +23,7 @@ use rmcp::{RoleServer, ServerHandler, schemars, tool, tool_handler, tool_router}
 use serde::{Deserialize, Serialize};
 use serde_json::json;
 use store::{HIGHLIGHT_END, HIGHLIGHT_START, MessageImportance, MessageRecord, RecentScope, Store};
+use tokio::sync::watch;
 
 use crate::auth::Caller;
 use crate::events::epoch_tag;
@@ -113,7 +114,7 @@ pub(crate) const TRANSCRIPTS_DISABLED: &str =
 pub struct TeamsTools {
     hub: Arc<AgentHub>,
     source: Arc<dyn TeamsSource>,
-    refreshed: Arc<Mutex<HashMap<String, (DateTime<Utc>, Instant, Refresh)>>>,
+    refreshed: Arc<Mutex<HashMap<String, Load>>>,
     connection_id: String,
     writers: Arc<Mutex<Vec<String>>>,
     tool_router: ToolRouter<Self>,
@@ -1590,51 +1591,53 @@ impl TeamsTools {
             .collect();
         stale.sort_by(|left, right| right.0.cmp(&left.0));
         let mut result = Refreshed::default();
-        let mut claimed: Vec<(DateTime<Utc>, String)> = Vec::new();
+        let mut loading = Vec::new();
+        let mut claimed = 0;
         {
             let mut refreshed = lock(&self.refreshed);
             for (last_message_at, conversation_id) in stale {
-                let known = refreshed
-                    .get(&conversation_id)
-                    .filter(|(loaded, at, state)| {
-                        let memory = match state {
-                            Refresh::Failed => FAILURE_MEMORY,
-                            Refresh::Loading | Refresh::Done => REFRESH_MEMORY,
-                        };
-                        *loaded == last_message_at && at.elapsed() < memory
-                    });
-                match known {
-                    Some((_, _, state)) => result.failed |= *state != Refresh::Done,
-                    None if claimed.len() == MAX_REFRESHED_CONVERSATIONS => result.more = true,
-                    None => {
-                        let loading = (last_message_at, Instant::now(), Refresh::Loading);
-                        refreshed.insert(conversation_id.clone(), loading);
-                        claimed.push((last_message_at, conversation_id));
-                    }
+                let known = refreshed.get(&conversation_id).filter(|load| {
+                    let memory = match *load.state.borrow() {
+                        Refresh::Failed => FAILURE_MEMORY,
+                        Refresh::Loading | Refresh::Done => REFRESH_MEMORY,
+                    };
+                    load.last_message_at == last_message_at && load.began.elapsed() < memory
+                });
+                if let Some(load) = known {
+                    // Also what another call loads: this one needs it just as much.
+                    loading.push((false, load.state.clone()));
+                    continue;
                 }
-            }
-        }
-        let handles: Vec<_> = claimed
-            .into_iter()
-            .map(|(last_message_at, conversation_id)| {
+                if claimed == MAX_REFRESHED_CONVERSATIONS {
+                    result.more = true;
+                    continue;
+                }
+                claimed += 1;
+                let (done, state) = watch::channel(Refresh::Loading);
+                loading.push((true, state.clone()));
+                let load = Load {
+                    last_message_at,
+                    began: Instant::now(),
+                    state,
+                };
+                refreshed.insert(conversation_id.clone(), load);
                 let source = self.source.clone();
-                let refreshed = self.refreshed.clone();
                 tokio::spawn(async move {
-                    let loaded = source.refresh_recent(vec![conversation_id.clone()]).await;
-                    let state = match loaded {
+                    let loaded = source.refresh_recent(vec![conversation_id]).await;
+                    done.send_replace(match loaded {
                         Ok(()) => Refresh::Done,
                         Err(_) => Refresh::Failed,
-                    };
-                    lock(&refreshed)
-                        .insert(conversation_id, (last_message_at, Instant::now(), state));
-                    state
-                })
-            })
-            .collect();
+                    });
+                });
+            }
+        }
         let deadline = tokio::time::Instant::now() + REFRESH_TIMEOUT;
-        for handle in handles {
-            let state = tokio::time::timeout_at(deadline, handle).await;
-            result.failed |= !matches!(state, Ok(Ok(Refresh::Done)));
+        for (new, mut state) in loading {
+            let ended = state.wait_for(|state| *state != Refresh::Loading);
+            let ended = tokio::time::timeout_at(deadline, ended).await;
+            let done = matches!(&ended, Ok(Ok(state)) if **state == Refresh::Done);
+            result.failed |= !done;
+            result.loaded |= done && new;
         }
         result
     }
@@ -3520,12 +3523,15 @@ pub(crate) struct Refreshed {
     pub more: bool,
     /// Some could not be loaded, or still load.
     pub failed: bool,
+    /// Something new was loaded, so it is worth to go on.
+    pub loaded: bool,
 }
 
 impl Refreshed {
     fn add(&mut self, other: Refreshed) {
         self.more |= other.more;
         self.failed |= other.failed;
+        self.loaded |= other.loaded;
     }
 
     pub fn incomplete(self) -> bool {
@@ -3538,6 +3544,14 @@ enum Refresh {
     Loading,
     Done,
     Failed,
+}
+
+/// The last load of the newer messages of a conversation.
+struct Load {
+    /// The last message it was for.
+    last_message_at: DateTime<Utc>,
+    began: Instant,
+    state: watch::Receiver<Refresh>,
 }
 
 struct RecentCandidate {
