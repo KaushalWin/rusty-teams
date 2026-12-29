@@ -1561,7 +1561,7 @@ async fn realtime_loop(
                 }
                 drop(probe_task);
                 live.store(false, Ordering::SeqCst);
-                gap.lost();
+                gap.lost(Utc::now());
                 let _ = events.send(BackendEvent::Live(LiveState::Reconnecting));
                 let _ = link.send(LinkSignal::Disconnected);
                 // A start that drops before it worked counts as a failed one, or it would loop at
@@ -1578,7 +1578,7 @@ async fn realtime_loop(
             }
             Err(error) => {
                 live.store(false, Ordering::SeqCst);
-                gap.lost();
+                gap.lost(Utc::now());
                 pending_starts = if live_start_waits_for_sign_in(&error) {
                     pending_starts + 1
                 } else {
@@ -1756,8 +1756,10 @@ fn live_after(kind: StatusKind, live: bool) -> bool {
     }
 }
 
-/// Longer than the app needs to notice a wake.
+/// No push for this long can be a sleep of the computer.
 const PUSH_PAUSE: chrono::TimeDelta = chrono::TimeDelta::minutes(1);
+/// How long after a sleep the wake or the dead connection can still go unnoticed.
+const SLEEP_NOTICED: chrono::TimeDelta = chrono::TimeDelta::minutes(5);
 
 /// Tracks whether pushes may have been missed since live updates last worked.
 #[derive(Debug, Default)]
@@ -1766,7 +1768,7 @@ struct LiveGap {
     connected: bool,
     /// When the last push arrived, or the connect if none did yet. A drop is noticed only later, after a sleep hours later.
     last_push: Option<DateTime<Utc>>,
-    /// The last time without a push for a while: its last push before and its first one after.
+    /// The longest recent time without a push: the last push before it and the first one after.
     pause: Option<(DateTime<Utc>, DateTime<Utc>)>,
     /// When the last push before the gap arrived.
     since: Option<DateTime<Utc>>,
@@ -1815,31 +1817,36 @@ impl MissedUpdates {
 
 impl LiveGap {
     fn pushed(&mut self, at: DateTime<Utc>) {
-        let before = self.last_push.replace(at);
-        if let Some(before) = before.filter(|before| at - *before > PUSH_PAUSE) {
+        let Some(before) = self.last_push.replace(at) else {
+            return;
+        };
+        let known = self.recent_pause(at).map(|(from, until)| until - from);
+        if at - before > known.unwrap_or(PUSH_PAUSE) {
             self.pause = Some((before, at));
         }
     }
 
-    /// The last push before the sleep that a wake ended. The first pushes after it can be handled
-    /// before the wake is noticed.
+    fn recent_pause(&self, now: DateTime<Utc>) -> Option<(DateTime<Utc>, DateTime<Utc>)> {
+        self.pause.filter(|(_, until)| now - *until < SLEEP_NOTICED)
+    }
+
+    /// The last push before a sleep that just ended, else the last one. The first pushes after a
+    /// sleep can be handled before the wake or the dead connection is noticed.
     fn before_sleep(&self, now: DateTime<Utc>) -> DateTime<Utc> {
-        let just_ended = self.pause.filter(|(_, end)| now - *end < PUSH_PAUSE);
-        let before = just_ended.map(|(before, _)| before);
+        let before = self.recent_pause(now).map(|(before, _)| before);
         before.or(self.last_push).unwrap_or(now)
     }
 
     /// Since when pushes were missed, for the read that a connect or a message loss asks for.
     fn take_since(&mut self) -> DateTime<Utc> {
-        let since = self.since.take().or(self.last_push);
-        since.unwrap_or_else(Utc::now)
+        let since = self.since.take();
+        since.unwrap_or_else(|| self.before_sleep(Utc::now()))
     }
 
-    fn lost(&mut self) {
+    fn lost(&mut self, now: DateTime<Utc>) {
         self.open = true;
-        let last_push = self.last_push;
-        self.since
-            .get_or_insert_with(|| last_push.unwrap_or_else(Utc::now));
+        let since = self.before_sleep(now);
+        self.since.get_or_insert(since);
     }
 
     /// The resync this status asks for: a full one after a connect that follows a loss, or a
@@ -1859,7 +1866,7 @@ impl LiveGap {
             }
             StatusKind::MessageLoss => Some(Resync::Full),
             StatusKind::Disconnected | StatusKind::Error => {
-                self.lost();
+                self.lost(Utc::now());
                 None
             }
         }
@@ -2405,7 +2412,11 @@ mod tests {
         gap.pushed(at(7200));
         gap.pushed(at(7201));
         assert_eq!(gap.before_sleep(at(7202)), at(10));
-        assert_eq!(gap.before_sleep(at(7300)), at(7201), "a later sleep");
+        gap.pushed(at(7280));
+        assert_eq!(gap.before_sleep(at(7290)), at(10), "a short pause after it");
+        gap.lost(at(7290));
+        assert_eq!(gap.take_since(), at(10));
+        assert_eq!(gap.before_sleep(at(9000)), at(7280), "a later sleep");
     }
 
     #[test]
@@ -2429,8 +2440,8 @@ mod tests {
         // The drop is noticed long after the last push, and again while it lasts.
         let mut gap = LiveGap::default();
         gap.pushed(at(40));
-        gap.lost();
-        gap.lost();
+        gap.lost(Utc::now());
+        gap.lost(Utc::now());
         assert_eq!(gap.take_since(), at(40));
         // A message loss comes without a drop.
         gap.pushed(at(50));
@@ -2465,7 +2476,7 @@ mod tests {
             gap.resync_after(StatusKind::Connected, true),
             Some(Resync::Full)
         );
-        gap.lost();
+        gap.lost(Utc::now());
         assert_eq!(
             gap.resync_after(StatusKind::Connected, true),
             Some(Resync::Full)
