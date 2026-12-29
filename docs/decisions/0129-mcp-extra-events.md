@@ -26,3 +26,4 @@ Sending these events to every agent would wake agents that do not expect them, a
 - An edit or deletion of an older message is not reported.
 - The extra events share the ring buffer of 1000 events with the others, so a client that waits long between calls loses old events sooner.
 - A personal account has no state from the start, so an edit or deletion is reported only in a chat that changed before.
+- An agent can hear of the same thing twice after a restart of the app: `new_message` for the last 2 minutes (as before this change), and `message_deleted` for a deletion made shortly before. The `message_id` tells them apart.
