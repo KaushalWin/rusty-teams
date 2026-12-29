@@ -178,8 +178,12 @@ pub enum AppEvent {
         video: bool,
     },
     StatusMessage,
-    /// Live updates were missed since this time, and the chat list was read after it.
-    MissedUpdates(DateTime<Utc>),
+    /// Live updates were missed since this time, and the chat list was read after it. `again`: a
+    /// second look for the same loss.
+    MissedUpdates {
+        since: DateTime<Utc>,
+        again: bool,
+    },
     /// The session is there and `engine` is set.
     EngineReady,
     PersonalSessionChanged,
@@ -3837,7 +3841,9 @@ impl AppState {
                 self.refresh_reminders(cx);
                 cx.emit(AppEvent::Status);
             }
-            BackendEvent::MissedUpdates(since) => cx.emit(AppEvent::MissedUpdates(since)),
+            BackendEvent::MissedUpdates { since, again } => {
+                cx.emit(AppEvent::MissedUpdates { since, again })
+            }
             BackendEvent::SyncProgress(progress) => {
                 if self.sync_progress != progress {
                     self.sync_progress = progress;

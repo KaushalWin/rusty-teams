@@ -19,6 +19,8 @@ pub const RETRIES: [Duration; 2] = [Duration::from_secs(5), Duration::from_secs(
 pub struct ConnectionWatch {
     /// The agents were told that it is lost, and not yet that it is back.
     lost: bool,
+    /// Updates were lost and the agents did not hear of it yet.
+    untold: bool,
     /// The connection works, whether or not the missed messages were read.
     up: bool,
     /// Counts the reads of missed messages. A new read or a drop makes the ones before it outdated.
@@ -45,9 +47,10 @@ impl ConnectionWatch {
     }
 
     /// Returns the number of this read and since when it has to look: also for what a read before
-    /// it did not get.
-    pub fn read_started(&mut self, since: DateTime<Utc>) -> (u64, DateTime<Utc>) {
+    /// it did not get. `again`: a second look for a loss that a read before it already ended.
+    pub fn read_started(&mut self, since: DateTime<Utc>, again: bool) -> (u64, DateTime<Utc>) {
         self.read += 1;
+        self.untold |= !again;
         let since = self.since.map_or(since, |known| known.min(since));
         self.since = Some(since);
         (self.read, since)
@@ -60,11 +63,12 @@ impl ConnectionWatch {
             return None;
         }
         self.since = None;
-        Some(if std::mem::take(&mut self.lost) {
-            LiveConnection::Restored
+        let untold = std::mem::take(&mut self.untold);
+        if std::mem::take(&mut self.lost) {
+            Some(LiveConnection::Restored)
         } else {
-            LiveConnection::MessagesMissed
-        })
+            untold.then_some(LiveConnection::MessagesMissed)
+        }
     }
 }
 
@@ -95,7 +99,8 @@ pub async fn read_missed<R: Future<Output = bool>>(
     }
 }
 
-/// The allowed conversations with a newer message than the stored ones, by the list just read.
+/// The allowed conversations with a newer message than their last sync got, by the list just read.
+/// The newest stored message does not count: a sent one is stored without those before it.
 fn conversations_to_read(store: &Store, policy: &AgentPolicy, since: DateTime<Utc>) -> Vec<String> {
     let since = since - MARGIN;
     let chats = store.recent_chats(usize::MAX >> 1).unwrap_or_default();
@@ -118,8 +123,8 @@ fn conversations_to_read(store: &Store, policy: &AgentPolicy, since: DateTime<Ut
             last.is_some_and(|last| last > since) && policy.can_read(*kind, id)
         })
         .filter(|(_, id, last)| {
-            let newest = store.messages(id, None, 1).unwrap_or_default();
-            *last > newest.first().map(|message| message.created_at)
+            let synced = store.sync_state(id).ok().flatten();
+            *last > synced.and_then(|state| state.newest_seen)
         })
         .map(|(_, id, _)| id)
         .collect()
@@ -130,7 +135,7 @@ mod tests {
     use std::cell::Cell;
 
     use mcp::Access;
-    use store::{ChannelRecord, ChatRecord, MessageRecord, TeamRecord};
+    use store::{ChannelRecord, ChatRecord, MessageRecord, SyncState, TeamRecord};
 
     use super::*;
 
@@ -147,7 +152,7 @@ mod tests {
         assert!(!watch.live_changed(LiveState::Connecting));
         assert!(!watch.live_changed(LiveState::Failed));
         assert!(!watch.live_changed(LiveState::Live));
-        let (read, _) = watch.read_started(at(1));
+        let (read, _) = watch.read_started(at(1), false);
         assert_eq!(watch.read_ended(read), Some(LiveConnection::Restored));
         assert!(watch.live_changed(LiveState::Reconnecting), "a new drop");
     }
@@ -157,17 +162,17 @@ mod tests {
         let mut watch = ConnectionWatch::default();
         watch.live_changed(LiveState::Failed);
         watch.live_changed(LiveState::Live);
-        let (first, _) = watch.read_started(at(1));
+        let (first, _) = watch.read_started(at(1), false);
         assert!(!watch.live_changed(LiveState::Reconnecting));
         // The chat list read of the first connect can end after the second drop.
-        let (while_down, _) = watch.read_started(at(2));
+        let (while_down, _) = watch.read_started(at(2), false);
         assert_eq!(watch.read_ended(while_down), None);
         watch.live_changed(LiveState::Live);
-        let (second, since) = watch.read_started(at(3));
+        let (second, since) = watch.read_started(at(3), false);
         assert_eq!(since, at(1), "what the first drop missed is still open");
         assert_eq!(watch.read_ended(first), None);
         assert_eq!(watch.read_ended(second), Some(LiveConnection::Restored));
-        assert_eq!(watch.read_started(at(9)).1, at(9));
+        assert_eq!(watch.read_started(at(9), false).1, at(9));
     }
 
     #[test]
@@ -175,9 +180,29 @@ mod tests {
         let mut watch = ConnectionWatch::default();
         for _ in 0..2 {
             assert!(!watch.live_changed(LiveState::MessageLoss));
-            let (read, _) = watch.read_started(at(1));
+            let (read, _) = watch.read_started(at(1), false);
             assert_eq!(watch.read_ended(read), Some(LiveConnection::MessagesMissed));
         }
+    }
+
+    #[test]
+    fn a_second_look_is_told_only_when_the_first_did_not_end() {
+        let mut watch = ConnectionWatch::default();
+        watch.live_changed(LiveState::MessageLoss);
+        let (first, _) = watch.read_started(at(1), false);
+        assert_eq!(
+            watch.read_ended(first),
+            Some(LiveConnection::MessagesMissed)
+        );
+        let (again, _) = watch.read_started(at(1), true);
+        assert_eq!(watch.read_ended(again), None);
+
+        watch.read_started(at(2), false);
+        let (again, _) = watch.read_started(at(2), true);
+        assert_eq!(
+            watch.read_ended(again),
+            Some(LiveConnection::MessagesMissed)
+        );
     }
 
     #[test]
@@ -245,8 +270,16 @@ mod tests {
             ..MessageRecord::default()
         };
         store
-            .upsert_messages(&[stored("missed", 50), stored("stored", 61)])
+            // The user sent the last one, and the sync did not get what came before it.
+            .upsert_messages(&[stored("missed", 61), stored("stored", 61)])
             .unwrap();
+        for (id, minute) in [("missed", 50), ("stored", 61)] {
+            let state = SyncState {
+                newest_seen: Some(at(minute)),
+                ..SyncState::default()
+            };
+            store.set_sync_state(id, &state).unwrap();
+        }
         let allowed = ["missed", "stored", "quiet"].map(str::to_owned);
         let policy = AgentPolicy {
             enabled: true,

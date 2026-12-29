@@ -147,8 +147,11 @@ pub enum BackendEvent {
         full: bool,
     },
     /// The chat list was read after live updates were missed, since this time. The messages of its
-    /// chats were not.
-    MissedUpdates(DateTime<Utc>),
+    /// chats were not. `again`: a second look for what the read before it could not list.
+    MissedUpdates {
+        since: DateTime<Utc>,
+        again: bool,
+    },
     /// `None` when the sync is over, also after an error or a stop.
     SyncProgress(Option<SyncProgress>),
     LiveRetry(Arc<Notify>),
@@ -215,7 +218,7 @@ impl BackendEvent {
             BackendEvent::Live(_) => "Live".into(),
             BackendEvent::Typing(_) => "Typing".into(),
             BackendEvent::Synced { .. } => "Synced".into(),
-            BackendEvent::MissedUpdates(_) => "MissedUpdates".into(),
+            BackendEvent::MissedUpdates { .. } => "MissedUpdates".into(),
             BackendEvent::SyncProgress(_) => "SyncProgress".into(),
             BackendEvent::LiveRetry(_) => "LiveRetry".into(),
             BackendEvent::Orgs(_) => "Orgs".into(),
@@ -1138,7 +1141,7 @@ async fn refresh_loop(
     let mut folder_login = FolderLogin::default();
     let mut clock = SyncClock::default();
     let mut pending_resync: Option<Resync> = None;
-    let mut looks_again = false;
+    let mut look_again: Option<DateTime<Utc>> = None;
     loop {
         let resync = if let Some(resync) = pending_resync.take() {
             resync
@@ -1169,9 +1172,9 @@ async fn refresh_loop(
         first_read_started.store(true, Ordering::SeqCst);
         // Before the read as well: only a list read after the connect shows all that was missed, and
         // only a full one knows the channels.
-        let missed_since = match resync {
-            Resync::Full => missed.take(),
-            Resync::Chats => None,
+        let (missed_since, second_look) = match resync {
+            Resync::Full => (missed.take(), look_again.take()),
+            Resync::Chats => (None, None),
         };
         let read = match resync {
             Resync::Full => engine.refresh_sidebar().await,
@@ -1213,15 +1216,13 @@ async fn refresh_loop(
                     at: Utc::now(),
                     full: false,
                 });
-                if let Some(since) = missed_since {
-                    let _ = events.send(BackendEvent::MissedUpdates(since));
+                if let Some(since) = missed_since.into_iter().chain(second_look).min() {
+                    let again = missed_since.is_none();
+                    let _ = events.send(BackendEvent::MissedUpdates { since, again });
                     // Without the marks the channels are not known: look once more, not for good.
-                    if !summary.marks_read && !std::mem::replace(&mut looks_again, true) {
-                        missed.note(since);
+                    if !summary.marks_read && !again {
+                        look_again = Some(since);
                     }
-                }
-                if summary.marks_read {
-                    looks_again = false;
                 }
                 if resync == Resync::Chats {
                     clock.record(resync, started, true, false);
@@ -1283,6 +1284,7 @@ async fn refresh_loop(
                 if let Some(since) = missed_since {
                     missed.note(since);
                 }
+                look_again = look_again.or(second_look);
                 sync_failing = true;
                 folder_login.sync_failed(&error.to_string());
                 if let Some((tenant, _)) = &open_guest

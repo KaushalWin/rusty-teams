@@ -12,8 +12,9 @@ While the live connection to Teams is down, `wait_for_event` returns nothing, ju
 
 ## Decision
 
-- After a drop, and after Teams says that it dropped updates, the next read of the chat list is followed by a read of the allowed chats and channels whose last message is newer than the stored ones and than the last push before the drop. Their messages come as normal `new_message` events. There is no timer: the app reads the chat list after a reconnect anyway. Only a read that began after the connect counts.
+- After a drop, and after Teams says that it dropped updates, the next read of the chat list is followed by a read of the allowed chats and channels whose last message is newer than their last sync and than the last push before the drop. Their messages come as normal `new_message` events, or as `late_message` (ADR 0129) when a newer message, such as one the user sent meanwhile, was stored first. There is no timer: the app reads the chat list after a reconnect anyway. Only a read that began after the connect counts.
 - `connection_changed` tells `lost`, `restored` and `messages_missed`, only when `include` (or `--type`) names it, like the events of ADR 0129. `restored` and `messages_missed` come after the messages were read, or after two retries failed. The last `new_message` events can follow shortly after. The first connect after the start is no event; a first connect that fails is `lost`.
+- When the read marks could not be read, the channels with new posts are not known. The next full read then looks once more, without a second event.
 - It follows the live state of the home org that the app shows in its banner. It names no conversation, so `event watch --conversation` lets it through.
 
 ## Consequences
