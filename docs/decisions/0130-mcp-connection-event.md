@@ -21,6 +21,7 @@ While the live connection to Teams is down, `wait_for_event` returns nothing, ju
 ## Consequences
 
 - An agent does not need to read its conversations on a timer to be sure.
+- The chat list is read on as long as a page ends with newer changes, up to the usual limit of a listing. ADR 0129 says how old an edited message can be.
 - An agent that starts to wait during a drop hears only `restored`.
 - An edit or deletion during the drop in a channel is reported only when the channel is read again, which a new post or opening it causes.
 - A personal account has no live connection of this kind, so it gets no such event.

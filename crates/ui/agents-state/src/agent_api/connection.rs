@@ -77,8 +77,9 @@ impl ConnectionWatch {
 }
 
 /// `changed` names the chats with a change after a time, also by an edit or a deletion. `read` loads
-/// the newest messages of these conversations and says whether all of it worked. One that still fails after the retries does not hold back the others or the event.
-pub async fn read_missed<R: Future<Output = bool>>(
+/// the newest messages of these conversations and returns those that failed. One that still fails
+/// after the retries does not hold back the others or the event.
+pub async fn read_missed<R: Future<Output = Vec<String>>>(
     hub: Arc<AgentHub>,
     store: Arc<Store>,
     since: DateTime<Utc>,
@@ -87,17 +88,26 @@ pub async fn read_missed<R: Future<Output = bool>>(
     read: impl Fn(Vec<String>) -> R,
 ) {
     let mut retries = retries.iter();
+    let mut failed: Option<Vec<String>> = None;
     loop {
-        // Again on a retry: what was read is left out, and the user can have changed the access.
+        // Again on a retry: the user can have changed the access.
         let (hub, store) = (hub.clone(), store.clone());
         let changed = changed(since - MARGIN);
         let wanted = tokio::task::spawn_blocking(move || {
             conversations_to_read(&store, &hub.policy(), since, &changed)
         });
-        let wanted = wanted.await.unwrap_or_default();
-        if wanted.is_empty() || read(wanted).await {
+        let mut wanted = wanted.await.unwrap_or_default();
+        if let Some(failed) = &failed {
+            wanted.retain(|id| failed.contains(id));
+        }
+        if wanted.is_empty() {
             return;
         }
+        let left = read(wanted).await;
+        if left.is_empty() {
+            return;
+        }
+        failed = Some(left);
         let Some(wait) = retries.next() else {
             return;
         };
@@ -224,11 +234,13 @@ mod tests {
     fn a_failed_read_is_tried_again() {
         let store = Arc::new(Store::open_in_memory().unwrap());
         store
-            .upsert_chats(&[ChatRecord {
-                id: "missed".to_owned(),
-                last_message_at: Some(at(1)),
-                ..ChatRecord::default()
-            }])
+            .upsert_chats(
+                &[("missed", 1), ("edited", -99)].map(|(id, minute)| ChatRecord {
+                    id: id.to_owned(),
+                    last_message_at: Some(at(minute)),
+                    ..ChatRecord::default()
+                }),
+            )
             .unwrap();
         let policy = AgentPolicy {
             enabled: true,
@@ -244,11 +256,19 @@ mod tests {
                 store.clone(),
                 at(0),
                 &[Duration::ZERO; 2],
-                |_| HashSet::new(),
-                |ids| {
-                    assert_eq!(ids, ["missed"]);
+                |since| {
+                    assert_eq!(since, at(0) - MARGIN);
+                    ["edited".to_owned()].into()
+                },
+                |mut ids| {
+                    ids.sort();
+                    match count.get() {
+                        0 => assert_eq!(ids, ["edited", "missed"]),
+                        _ => assert_eq!(ids, ["edited"], "only what failed"),
+                    }
                     count.set(count.get() + 1);
-                    std::future::ready(count.get() > failures)
+                    let failed = (count.get() <= failures).then(|| "edited".to_owned());
+                    std::future::ready(failed.into_iter().collect())
                 },
             ));
             count.get()

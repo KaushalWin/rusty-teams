@@ -132,6 +132,7 @@ pub fn graph_chat(conversation: &Value, members: Vec<Value>, bots: Vec<Value>) -
         "createdDateTime": created,
         "lastUpdatedDateTime": last_updated,
         "lastChangeDateTime": millis_text(&conversation["lastUpdatedMessageVersion"]),
+        "sortedByDateTime": millis_text(&conversation["version"]),
         "members": members,
         "bots": bots,
         "lastMessagePreview": preview,
@@ -383,6 +384,7 @@ mod tests {
         let picture = "https://eu-prod.asyncgw.teams.microsoft.com/v1/objects/0-weu-d1-abc/views/avatar_fullsize";
         let mut group = conversation("19:a@thread.v2", "Chat");
         group["lastUpdatedMessageVersion"] = json!(1794474999021i64);
+        group["version"] = json!(1794474999035i64);
         group["threadProperties"]["picture"] = json!(format!("URL@{picture}"));
         let record = chat_record(&graph_chat(&group, Vec::new(), Vec::new()).unwrap(), "me");
         assert_eq!(record.picture_url.as_deref(), Some(picture));
@@ -393,6 +395,8 @@ mod tests {
         assert_eq!(chat.threaded, Some(true));
         let changed = chat.last_change_date_time.unwrap();
         assert_eq!(changed.timestamp_millis(), 1794474999021);
+        let sorted_by = chat.sorted_by_date_time.unwrap();
+        assert_eq!(sorted_by.timestamp_millis(), 1794474999035);
 
         group["threadProperties"]["picture"] =
             json!("URL@https://evil.example/v1/objects/x/views/avatar_fullsize");
