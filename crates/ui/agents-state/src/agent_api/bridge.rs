@@ -610,7 +610,7 @@ impl MessageReporter {
         &mut self,
         store: &Store,
         hub: &AgentHub,
-        mut stored_late: HashMap<String, HashSet<String>>,
+        mut stored_late: LateIds,
         my_id: Option<&str>,
     ) {
         for conversation_id in locked(&self.versions).known() {
@@ -675,8 +675,8 @@ impl MessageReporter {
         }
     }
 
-    /// What was before the start is not reported: an edit has its time, a deletion has none and
-    /// needs the state from before.
+    /// Edits and deletions need a known state from before. An edit made before the start is left
+    /// out by its time; a deletion has none, so one made while the app was closed can still show.
     fn change(
         &self,
         before: Option<&MessageVersion>,
@@ -693,7 +693,7 @@ impl MessageReporter {
         }
         now.edited_at
             .filter(|edited_at| *edited_at > self.started_at)
-            .filter(|_| before.is_none_or(|before| now.edited_at > before.edited_at))
+            .filter(|_| before.is_some_and(|before| now.edited_at > before.edited_at))
             .map(MessageChange::Edited)
     }
 }
@@ -713,51 +713,81 @@ fn push_message_change(
         created_at,
         ..
     } = message;
-    let (kind, at) = match change {
-        MessageChange::Edited(edited_at) => (
-            EventKind::MessageEdited {
-                conversation_id,
-                message_id,
-                sender,
-                own,
-                edited_at,
-                preview,
-            },
+    let kind = match change {
+        MessageChange::Edited(edited_at) => EventKind::MessageEdited {
+            conversation_id,
+            message_id,
+            sender,
+            own,
             edited_at,
-        ),
-        MessageChange::Deleted => (
-            EventKind::MessageDeleted {
-                conversation_id,
-                message_id,
-                sender,
-                own,
-            },
-            Utc::now(),
-        ),
-        MessageChange::Late => (
-            EventKind::LateMessage {
-                conversation_id,
-                message_id,
-                sender,
-                own,
-                sent_at: created_at,
-                preview,
-            },
-            created_at,
-        ),
+            preview,
+        },
+        MessageChange::Deleted => EventKind::MessageDeleted {
+            conversation_id,
+            message_id,
+            sender,
+            own,
+        },
+        MessageChange::Late => EventKind::LateMessage {
+            conversation_id,
+            message_id,
+            sender,
+            own,
+            sent_at: created_at,
+            preview,
+        },
     };
-    hub.push_at(kind, at);
+    // Now, not when it was written: a poll with an age limit would drop what comes late.
+    hub.push_at(kind, Utc::now());
+}
+
+/// Ids of messages stored outside the usual order, by conversation.
+type LateIds = HashMap<String, HashSet<String>>;
+
+/// Keeps which conversation changed and which of its messages were stored late.
+fn note_change(event: CoreEvent, changed: &mut LateIds) {
+    match event {
+        CoreEvent::MessagesChanged { conversation_id } => {
+            changed.entry(conversation_id).or_default();
+        }
+        CoreEvent::MessagesStoredLate {
+            conversation_id,
+            message_ids,
+        } => changed
+            .entry(conversation_id)
+            .or_default()
+            .extend(message_ids),
+        _ => {}
+    }
+}
+
+/// Reads what is left after a lag, so that the rescan knows the late messages among it. One whose
+/// notice was dropped cannot be told from a new message.
+fn drain_changes(
+    receiver: &mut tokio::sync::broadcast::Receiver<CoreEvent>,
+    changed: &mut LateIds,
+) {
+    use tokio::sync::broadcast::error::TryRecvError;
+    loop {
+        match receiver.try_recv() {
+            Ok(event) => note_change(event, changed),
+            Err(TryRecvError::Lagged(_)) => {}
+            Err(TryRecvError::Empty | TryRecvError::Closed) => return,
+        }
+    }
 }
 
 pub fn spawn_message_bridge(engine: Arc<Engine>, hub: Arc<AgentHub>, source: Arc<AppSource>) {
-    let mut reporter = MessageReporter::from_now();
+    let reporter = MessageReporter::from_now();
+    let versions = reporter.versions.clone();
+    let reporter = Arc::new(Mutex::new(reporter));
     let watch: Arc<SharedWatch> = Arc::default();
     let rescan = Arc::new(AtomicBool::new(false));
     let wake = Arc::new(tokio::sync::Notify::new());
     drop(runtime::spawn({
         let (watch, versions, hub, source, rescan, wake) = (
             watch.clone(),
-            reporter.versions.clone(),
+            versions,
             hub.clone(),
             source.clone(),
             rescan.clone(),
@@ -803,38 +833,19 @@ pub fn spawn_message_bridge(engine: Arc<Engine>, hub: Arc<AgentHub>, source: Arc
     }));
     drop(runtime::spawn(async move {
         let mut receiver = engine.subscribe();
-        let mut stored_late: HashMap<String, HashSet<String>> = HashMap::new();
+        let mut stored_late: LateIds = HashMap::new();
         loop {
             let conversation_id = match receiver.recv().await {
-                Ok(CoreEvent::MessagesChanged { conversation_id }) => conversation_id,
-                Ok(CoreEvent::MessagesStoredLate {
-                    conversation_id,
-                    message_ids,
-                }) => {
-                    stored_late
-                        .entry(conversation_id)
-                        .or_default()
-                        .extend(message_ids);
+                Ok(CoreEvent::MessagesChanged { conversation_id }) => Some(conversation_id),
+                Ok(event) => {
+                    note_change(event, &mut stored_late);
                     continue;
                 }
-                Ok(_) => continue,
                 Err(tokio::sync::broadcast::error::RecvError::Lagged(_)) => {
                     rescan.store(true, Ordering::SeqCst);
                     wake.notify_one();
-                    let Ok(store) = mcp::TeamsSource::store(source.as_ref()) else {
-                        continue;
-                    };
-                    let my_id = mcp::TeamsSource::me_id(source.as_ref());
-                    let hub = hub.clone();
-                    let late = std::mem::take(&mut stored_late);
-                    let rescanned = tokio::task::spawn_blocking(move || {
-                        reporter.rescan(&store, &hub, late, my_id.as_deref());
-                        reporter
-                    })
-                    .await;
-                    let Ok(rescanned) = rescanned else { return };
-                    reporter = rescanned;
-                    continue;
+                    drain_changes(&mut receiver, &mut stored_late);
+                    None
                 }
                 Err(tokio::sync::broadcast::error::RecvError::Closed) => return,
             };
@@ -842,17 +853,24 @@ pub fn spawn_message_bridge(engine: Arc<Engine>, hub: Arc<AgentHub>, source: Arc
                 continue;
             };
             let my_id = mcp::TeamsSource::me_id(source.as_ref());
-            let late = stored_late.remove(&conversation_id).unwrap_or_default();
-            reporter.conversation_changed(&store, &hub, &conversation_id, &late, my_id.as_deref());
-            let (watch, hub, store, conversation_id) = (
-                watch.clone(),
-                hub.clone(),
-                store.clone(),
-                conversation_id.clone(),
-            );
+            let (reporter, watch, hub) = (reporter.clone(), watch.clone(), hub.clone());
+            let late = match &conversation_id {
+                Some(id) => stored_late.remove_entry(id).into_iter().collect(),
+                None => std::mem::take(&mut stored_late),
+            };
             let _ = tokio::task::spawn_blocking(move || {
-                publish_reaction_changes(&watch, &hub, &store, &conversation_id, my_id.as_deref());
-                expire_reaction_proposals(&hub, &store, &conversation_id, my_id.as_deref());
+                let my_id = my_id.as_deref();
+                let mut reporter = reporter
+                    .lock()
+                    .unwrap_or_else(|poisoned| poisoned.into_inner());
+                let Some(id) = conversation_id else {
+                    reporter.rescan(&store, &hub, late, my_id);
+                    return;
+                };
+                let late = late.get(&id).cloned().unwrap_or_default();
+                reporter.conversation_changed(&store, &hub, &id, &late, my_id);
+                publish_reaction_changes(&watch, &hub, &store, &id, my_id);
+                expire_reaction_proposals(&hub, &store, &id, my_id);
             })
             .await;
         }
@@ -861,7 +879,7 @@ pub fn spawn_message_bridge(engine: Arc<Engine>, hub: Arc<AgentHub>, source: Arc
 
 #[cfg(test)]
 mod tests {
-    use std::collections::HashMap;
+    use std::collections::{HashMap, HashSet};
     use std::sync::Arc;
     use std::time::Duration;
 
@@ -872,6 +890,7 @@ mod tests {
     };
     use serde_json::json;
     use store::{MessageRecord, Store};
+    use teams_core::CoreEvent;
 
     use super::{
         AgentHub, MessageReporter, ReactionWatch, SharedWatch, apply, expire_reaction_proposals,
@@ -1176,10 +1195,41 @@ mod tests {
         report(&mut reporter, &hub, &store, &[]);
         assert!(!locked(&reporter.versions).knows(CONVERSATION));
 
+        // A change can come before the next seed.
         hub.set_policy(enabled_policy());
+        report(&mut reporter, &hub, &store, &[]);
         run(seed_versions(&reporter.versions, &hub.policy(), &store));
         report(&mut reporter, &hub, &store, &[]);
         assert!(changes(&hub).is_empty());
+
+        store
+            .upsert_messages(&[edited(&message("old", ME, &[]), 5)])
+            .unwrap();
+        report(&mut reporter, &hub, &store, &[]);
+        assert_eq!(changes(&hub), [("edited", "old".to_owned())]);
+    }
+
+    #[test]
+    fn a_lag_keeps_the_late_notices_that_are_left() {
+        let (sender, mut receiver) = tokio::sync::broadcast::channel(2);
+        let changed = |id: &str| CoreEvent::MessagesChanged {
+            conversation_id: id.to_owned(),
+        };
+        sender.send(changed("dropped")).unwrap();
+        sender
+            .send(CoreEvent::MessagesStoredLate {
+                conversation_id: "a".to_owned(),
+                message_ids: vec!["m1".to_owned()],
+            })
+            .unwrap();
+        sender.send(changed("b")).unwrap();
+        let mut found = HashMap::new();
+        super::drain_changes(&mut receiver, &mut found);
+        let expected = [
+            ("a".to_owned(), HashSet::from(["m1".to_owned()])),
+            ("b".to_owned(), HashSet::new()),
+        ];
+        assert_eq!(found, HashMap::from(expected));
     }
 
     #[test]
