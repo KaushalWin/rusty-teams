@@ -201,9 +201,6 @@ pub struct Chat {
     /// When any message last changed, also by an edit or a deletion; only the chat service says so.
     #[serde(default)]
     pub last_change_date_time: Option<DateTime<Utc>>,
-    /// The time the chat service sorts its list by. Never before `last_change_date_time`.
-    #[serde(default)]
-    pub sorted_by_date_time: Option<DateTime<Utc>>,
     #[serde(default)]
     pub members: Vec<Member>,
     /// Agents and bots in the chat, beside the people in `members`. Graph does

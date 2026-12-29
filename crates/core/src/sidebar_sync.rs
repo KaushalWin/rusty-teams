@@ -205,8 +205,7 @@ impl<R: Remote> SyncEngine<R> {
             let changed = |chat: &graph::Chat| Some((chat.id.clone(), chat.last_change_date_time?));
             changes.extend(page.items.iter().filter_map(changed));
             // An edit moves no last message, so `any_changed` does not see it.
-            let sorted_by = page.items.last().and_then(|chat| chat.sorted_by_date_time);
-            let more_edits = newest_known.is_some() && sorted_by > newest_known;
+            let more_edits = newest_known.is_some() && page.sorted_down_to > newest_known;
             let any_changed = self.any_chat_changed(&records)?;
             self.store.upsert_chats(&records)?;
             self.store_external_people().await?;
@@ -597,6 +596,7 @@ impl<R: Remote> SyncEngine<R> {
                     .filter(|chat| !now_existing.contains(&chat.id))
                     .collect(),
                 next_link: None,
+                sorted_down_to: None,
             };
             if !page.items.is_empty() {
                 self.resolve_bot_partners(&page.items, &me).await;
@@ -663,6 +663,7 @@ impl<R: Remote> SyncEngine<R> {
         let page = ChatsPage {
             items: vec![chat],
             next_link: None,
+            sorted_down_to: None,
         };
         self.resolve_bot_partners(&page.items, &me).await;
         self.store_external_people().await?;
