@@ -1144,13 +1144,17 @@ impl TeamsTools {
                 .unwrap_or(DEFAULT_WAIT_SECONDS)
                 .clamp(1, MAX_WAIT_SECONDS),
         );
-        let quiet = Duration::from_secs(params.quiet_seconds.unwrap_or(0).min(MAX_WAIT_SECONDS));
         let progress_token = meta.get_progress_token();
         let deadline = tokio::time::Instant::now() + timeout;
         let mut cursor = params.since.or_else(|| Some(self.hub.last_seq()));
         let missed = params
             .since
             .is_some_and(|since| self.hub.events_gone(since));
+        let quiet = match missed {
+            // What is left comes at once, so that `next` is a known position again.
+            true => Duration::ZERO,
+            false => Duration::from_secs(params.quiet_seconds.unwrap_or(0).min(MAX_WAIT_SECONDS)),
+        };
         let mut elapsed_intervals = 0.0;
         let writers = self.writers();
         loop {

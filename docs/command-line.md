@@ -206,7 +206,7 @@ teams event watch --once --quiet 5 -o jsonl
 teams event watch --once --quiet 5 -o jsonl --since "v1:..."
 ```
 
-The app keeps the last 1000 events, and only while it runs. When some after your cursor are gone, the first event is `events_missing`. Then list the messages since the time of your last event with `message list --since TIME`, and go on from the cursor of the last event you got. The first time, start the watch before you list the messages: what comes in between is then in both, not in neither. When the app closes, the watch ends with exit code 3.
+The app keeps the last 1000 events, and only while it runs. When some after your cursor are gone, the first event is `events_missing`. Then list the messages since the time of your last event with `message list --since TIME`, and go on from the cursor of the last line you got, also when that is `events_missing`. The first time, start the watch before you list the messages: what comes in between is then in both, not in neither. When the app closes, the watch ends with exit code 3.
 
 ## Calls
 
