@@ -1103,6 +1103,9 @@ pub struct AgentHub {
     sign_in_needed: std::sync::atomic::AtomicBool,
     /// Identifies this process's event sequence so cursors from an earlier run are detected.
     epoch: String,
+    /// Whether the app read the chat list since it started. Before that it does not know what was
+    /// written while it was closed.
+    chat_list_read: tokio::sync::watch::Sender<bool>,
 }
 
 impl AgentHub {
@@ -1121,7 +1124,19 @@ impl AgentHub {
             headless: std::sync::atomic::AtomicBool::new(false),
             sign_in_needed: std::sync::atomic::AtomicBool::new(false),
             epoch: uuid::Uuid::new_v4().simple().to_string(),
+            chat_list_read: tokio::sync::watch::Sender::new(false),
         })
+    }
+
+    pub fn chat_list_was_read(&self) {
+        self.chat_list_read.send_replace(true);
+    }
+
+    /// Waits until the chat list was read once. False when that takes longer than `limit`.
+    pub(crate) async fn chat_list_ready(&self, limit: Duration) -> bool {
+        let mut read = self.chat_list_read.subscribe();
+        let ready = tokio::time::timeout(limit, read.wait_for(|read| *read)).await;
+        matches!(ready, Ok(Ok(_)))
     }
 
     pub fn set_headless(&self, headless: bool) {

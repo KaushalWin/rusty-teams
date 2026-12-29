@@ -4,6 +4,7 @@
 
 use std::collections::BTreeMap;
 use std::sync::Arc;
+use std::time::Duration;
 
 use axum::Router;
 use axum::extract::{Path, State};
@@ -81,6 +82,8 @@ const NO_FOLDER: &str = "none";
 const ORGANIZE_DISABLED: &str =
     "organizing the chat list is turned off (enable it in Rusty Teams Settings > MCP and CLI)";
 const MAX_WAIT_SECONDS: u64 = 50;
+/// How long a list loads the newer messages of more and more conversations.
+const LOADING_LIMIT: Duration = Duration::from_secs(60);
 /// Teams takes a message within a second or two. After this the command ends without its id.
 const DELIVERY_WAIT: std::time::Duration = std::time::Duration::from_secs(20);
 
@@ -2225,6 +2228,13 @@ impl Commands {
                 "--unread only works without a conversation",
             ));
         }
+        let mut incomplete = false;
+        if let Some(since) = asked.since
+            && asked.page.cursor.is_none()
+        {
+            let refresh = self.tools.refresh_conversation(&conversation, since);
+            incomplete = !refresh.await.map_err(Failure::from_tool)?;
+        }
         let page = self
             .tools
             .read_messages(Parameters(ReadMessagesParams {
@@ -2258,7 +2268,11 @@ impl Commands {
             })
             .map(renamed)
             .collect();
-        Ok(json!({"items": items, "next_cursor": next}))
+        let mut list = json!({"items": items, "next_cursor": next});
+        if incomplete {
+            list["incomplete"] = json!(true);
+        }
+        Ok(list)
     }
 
     async fn saved(&self, asked: MessagesAsked) -> Answer {
@@ -2383,18 +2397,21 @@ impl Commands {
         if asked.thread.is_some() {
             return Err(Failure::argument("--thread needs a conversation"));
         }
-        let page = self
-            .tools
-            .recent_messages(Parameters(RecentMessagesParams {
+        let deadline = tokio::time::Instant::now() + LOADING_LIMIT;
+        let (mut page, refreshed) = loop {
+            let params = RecentMessagesParams {
                 since: asked.since,
                 limit: Some(asked.page.limit()),
                 unread_only: Some(asked.unread),
                 kinds: None,
                 cursor: asked.page.cursor.clone(),
-            }))
-            .await
-            .map_err(Failure::from_tool)?;
-        let mut page: Value = serde_json::from_str(&page).map_err(Failure::internal)?;
+            };
+            let page = self.tools.recent_page(params).await;
+            let (page, refreshed) = page.map_err(Failure::from_tool)?;
+            if !refreshed.more || tokio::time::Instant::now() >= deadline {
+                break (page, refreshed);
+            }
+        };
         let items: Vec<Value> = match page["messages"].take() {
             Value::Array(messages) => messages
                 .into_iter()
@@ -2405,7 +2422,11 @@ impl Commands {
                 .collect(),
             _ => Vec::new(),
         };
-        Ok(json!({"items": items, "next_cursor": page["next_cursor"].take()}))
+        let mut list = json!({"items": items, "next_cursor": page["next_cursor"].take()});
+        if refreshed.incomplete() {
+            list["incomplete"] = json!(true);
+        }
+        Ok(list)
     }
 
     async fn message_with_link(&self, asked: MessageAsked) -> Answer {

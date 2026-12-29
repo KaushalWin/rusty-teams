@@ -72,6 +72,8 @@ const MAX_REFRESHED_CONVERSATIONS: usize = 10;
 pub(crate) const REFRESH_TIMEOUT: Duration = Duration::from_secs(10);
 const RECEIPT_REFRESH_TIMEOUT: Duration = Duration::from_secs(3);
 const REFRESH_MEMORY: Duration = Duration::from_secs(300);
+/// Soon again, but a call must not wait for the same failure each time.
+const FAILURE_MEMORY: Duration = Duration::from_secs(20);
 const DEFAULT_WAIT_SECONDS: u64 = 25;
 const MAX_WAIT_SECONDS: u64 = 50;
 const PROGRESS_INTERVAL: Duration = Duration::from_secs(10);
@@ -111,7 +113,7 @@ pub(crate) const TRANSCRIPTS_DISABLED: &str =
 pub struct TeamsTools {
     hub: Arc<AgentHub>,
     source: Arc<dyn TeamsSource>,
-    refreshed: Arc<Mutex<HashMap<String, (DateTime<Utc>, Instant)>>>,
+    refreshed: Arc<Mutex<HashMap<String, (DateTime<Utc>, Instant, Refresh)>>>,
     connection_id: String,
     writers: Arc<Mutex<Vec<String>>>,
     tool_router: ToolRouter<Self>,
@@ -793,13 +795,29 @@ impl TeamsTools {
 
     #[tool(
         annotations(read_only_hint = true),
-        description = "The newest messages across all allowed chats, channels and meeting chats, newest first - use it to catch up after being away. Cached messages only: the app refreshes recently active conversations first, but old history it never opened is not included. Defaults to the last 24 hours, 50 messages (max 200). Filters: unread_only, kinds. Returns conversation_id, conversation (title) and the same fields as read_messages (without read_receipt) for each message, plus next_cursor when more are available."
+        description = "The newest messages across all allowed chats, channels and meeting chats, newest first - use it to catch up after being away. Cached messages only: the app refreshes recently active conversations first, but old history it never opened is not included. Defaults to the last 24 hours, 50 messages (max 200). Filters: unread_only, kinds. Returns conversation_id, conversation (title) and the same fields as read_messages (without read_receipt) for each message, plus next_cursor when more are available. incomplete is true when newer messages of some conversations could not be loaded in time, for example right after the start of the app: call again to load the rest."
     )]
     pub(crate) async fn recent_messages(
         &self,
         Parameters(params): Parameters<RecentMessagesParams>,
     ) -> Result<String, String> {
+        let (mut page, refreshed) = self.recent_page(params).await?;
+        if refreshed.incomplete() {
+            page["incomplete"] = json!(true);
+        }
+        Ok(render(page))
+    }
+
+    pub(crate) async fn recent_page(
+        &self,
+        params: RecentMessagesParams,
+    ) -> Result<(serde_json::Value, Refreshed), String> {
         ensure_short(&[("cursor", params.cursor.as_deref().unwrap_or_default())])?;
+        let mut refreshed = Refreshed::default();
+        if params.cursor.is_none() {
+            // What was written while the app was closed is known only from then on.
+            refreshed.failed = !self.hub.chat_list_ready(REFRESH_TIMEOUT).await;
+        }
         let policy = self.hub.policy();
         let store = self.store()?;
         let limit = params
@@ -822,48 +840,9 @@ impl TeamsTools {
         };
         let my_user_id = self.source.me_id();
 
-        let mut candidates: Vec<RecentCandidate> = Vec::new();
-        for chat in allowed_chats(&store, &policy)? {
-            let kind = chat_kind(&chat);
-            let recent_kind = match kind {
-                ConversationKind::Meeting => RecentKind::Meeting,
-                _ => RecentKind::Chat,
-            };
-            if !wanted(recent_kind) || (unread_only && !chat.unread) {
-                continue;
-            }
-            let after = match chat.last_read_at.filter(|_| unread_only) {
-                Some(last_read_at) => since.max(last_read_at),
-                None => since,
-            };
-            candidates.push(RecentCandidate {
-                title: chat.display_title(),
-                conversation_id: chat.id,
-                kind,
-                last_message_at: chat.last_message_at,
-                after,
-            });
-        }
-        if wanted(RecentKind::Channel) {
-            let sidebar = store.sidebar().map_err(failure)?;
-            for (team, channel) in sidebar.channels_once() {
-                if !policy.can_read(ConversationKind::Channel, &channel.id)
-                    || (unread_only && !channel.unread)
-                {
-                    continue;
-                }
-                candidates.push(RecentCandidate {
-                    title: format!("{} / {}", team.team.name, channel.name),
-                    conversation_id: channel.id.clone(),
-                    kind: ConversationKind::Channel,
-                    last_message_at: channel.last_message_at,
-                    after: since,
-                });
-            }
-        }
-
+        let candidates = recent_candidates(&store, &policy, since, unread_only, wanted)?;
         if before.is_none() {
-            self.refresh_stale(&store, &candidates, since).await;
+            refreshed.add(self.refresh_stale(&store, &candidates, since).await);
         }
 
         let scopes: Vec<RecentScope> = candidates
@@ -913,10 +892,11 @@ impl TeamsTools {
                 })
             })
             .collect();
-        Ok(render(json!({
+        let page = json!({
             "messages": messages,
             "next_cursor": next_cursor,
-        })))
+        });
+        Ok((page, refreshed))
     }
 
     #[tool(
@@ -1567,12 +1547,26 @@ impl TeamsTools {
         self.source.store().map_err(failure)
     }
 
+    /// Loads the newer messages of one conversation. False when that did not work.
+    pub(crate) async fn refresh_conversation(
+        &self,
+        conversation_id: &str,
+        since: DateTime<Utc>,
+    ) -> Result<bool, String> {
+        let ready = self.hub.chat_list_ready(REFRESH_TIMEOUT).await;
+        let store = self.store()?;
+        let mut candidates = recent_candidates(&store, &self.hub.policy(), since, false, |_| true)?;
+        candidates.retain(|candidate| candidate.conversation_id == conversation_id);
+        let refreshed = self.refresh_stale(&store, &candidates, since).await;
+        Ok(ready && !refreshed.incomplete())
+    }
+
     async fn refresh_stale(
         &self,
         store: &Store,
         candidates: &[RecentCandidate],
         since: DateTime<Utc>,
-    ) {
+    ) -> Refreshed {
         let mut stale: Vec<(DateTime<Utc>, String)> = candidates
             .iter()
             .filter_map(|candidate| {
@@ -1582,47 +1576,64 @@ impl TeamsTools {
                     .ok()?
                     .first()
                     .map(|message| message.created_at);
-                newest_stored
-                    .is_none_or(|stored| last_message_at > stored)
+                // A message that came live, or the user's own, is stored without those before it.
+                let synced = store.sync_state(&candidate.conversation_id).ok().flatten();
+                let gap = synced
+                    .and_then(|state| state.newest_seen)
+                    .is_some_and(|seen| last_message_at > seen);
+                (gap || newest_stored.is_none_or(|stored| last_message_at > stored))
                     .then(|| (last_message_at, candidate.conversation_id.clone()))
             })
             .collect();
         stale.sort_by(|left, right| right.0.cmp(&left.0));
-        let claimed: Vec<(DateTime<Utc>, String)> = {
+        let mut result = Refreshed::default();
+        let mut claimed: Vec<(DateTime<Utc>, String)> = Vec::new();
+        {
             let mut refreshed = lock(&self.refreshed);
-            stale
-                .into_iter()
-                .filter(|(last_message_at, conversation_id)| {
-                    let current =
-                        refreshed
-                            .get(conversation_id)
-                            .is_some_and(|(refreshed_for, at)| {
-                                refreshed_for == last_message_at && at.elapsed() < REFRESH_MEMORY
-                            });
-                    if !current {
-                        refreshed
-                            .insert(conversation_id.clone(), (*last_message_at, Instant::now()));
+            for (last_message_at, conversation_id) in stale {
+                let known = refreshed
+                    .get(&conversation_id)
+                    .filter(|(loaded, at, state)| {
+                        let memory = match state {
+                            Refresh::Failed => FAILURE_MEMORY,
+                            Refresh::Loading | Refresh::Done => REFRESH_MEMORY,
+                        };
+                        *loaded == last_message_at && at.elapsed() < memory
+                    });
+                match known {
+                    Some((_, _, state)) => result.failed |= *state != Refresh::Done,
+                    None if claimed.len() == MAX_REFRESHED_CONVERSATIONS => result.more = true,
+                    None => {
+                        let loading = (last_message_at, Instant::now(), Refresh::Loading);
+                        refreshed.insert(conversation_id.clone(), loading);
+                        claimed.push((last_message_at, conversation_id));
                     }
-                    !current
-                })
-                .take(MAX_REFRESHED_CONVERSATIONS)
-                .collect()
-        };
+                }
+            }
+        }
         let handles: Vec<_> = claimed
             .into_iter()
             .map(|(last_message_at, conversation_id)| {
                 let source = self.source.clone();
                 let refreshed = self.refreshed.clone();
                 tokio::spawn(async move {
-                    let _ = source.refresh_recent(vec![conversation_id.clone()]).await;
-                    lock(&refreshed).insert(conversation_id, (last_message_at, Instant::now()));
+                    let loaded = source.refresh_recent(vec![conversation_id.clone()]).await;
+                    let state = match loaded {
+                        Ok(()) => Refresh::Done,
+                        Err(_) => Refresh::Failed,
+                    };
+                    lock(&refreshed)
+                        .insert(conversation_id, (last_message_at, Instant::now(), state));
+                    state
                 })
             })
             .collect();
         let deadline = tokio::time::Instant::now() + REFRESH_TIMEOUT;
         for handle in handles {
-            let _ = tokio::time::timeout_at(deadline, handle).await;
+            let state = tokio::time::timeout_at(deadline, handle).await;
+            result.failed |= !matches!(state, Ok(Ok(Refresh::Done)));
         }
+        result
     }
 
     fn agent(&self, session_id: Option<&str>, client: &Peer<RoleServer>) -> Option<String> {
@@ -3447,6 +3458,83 @@ fn decode_images(
             })
         })
         .collect()
+}
+
+/// The allowed conversations `recent_messages` looks into.
+fn recent_candidates(
+    store: &Store,
+    policy: &AgentPolicy,
+    since: DateTime<Utc>,
+    unread_only: bool,
+    wanted: impl Fn(RecentKind) -> bool,
+) -> Result<Vec<RecentCandidate>, String> {
+    let mut candidates: Vec<RecentCandidate> = Vec::new();
+    for chat in allowed_chats(store, policy)? {
+        let kind = chat_kind(&chat);
+        let recent_kind = match kind {
+            ConversationKind::Meeting => RecentKind::Meeting,
+            _ => RecentKind::Chat,
+        };
+        if !wanted(recent_kind) || (unread_only && !chat.unread) {
+            continue;
+        }
+        let after = match chat.last_read_at.filter(|_| unread_only) {
+            Some(last_read_at) => since.max(last_read_at),
+            None => since,
+        };
+        candidates.push(RecentCandidate {
+            title: chat.display_title(),
+            conversation_id: chat.id,
+            kind,
+            last_message_at: chat.last_message_at,
+            after,
+        });
+    }
+    if wanted(RecentKind::Channel) {
+        let sidebar = store.sidebar().map_err(failure)?;
+        for (team, channel) in sidebar.channels_once() {
+            if !policy.can_read(ConversationKind::Channel, &channel.id)
+                || (unread_only && !channel.unread)
+            {
+                continue;
+            }
+            candidates.push(RecentCandidate {
+                title: format!("{} / {}", team.team.name, channel.name),
+                conversation_id: channel.id.clone(),
+                kind: ConversationKind::Channel,
+                last_message_at: channel.last_message_at,
+                after: since,
+            });
+        }
+    }
+    Ok(candidates)
+}
+
+/// What a refresh from Teams did not get.
+#[derive(Clone, Copy, Default)]
+pub(crate) struct Refreshed {
+    /// More conversations than one call loads have newer messages: the next call goes on.
+    pub more: bool,
+    /// Some could not be loaded, or still load.
+    pub failed: bool,
+}
+
+impl Refreshed {
+    fn add(&mut self, other: Refreshed) {
+        self.more |= other.more;
+        self.failed |= other.failed;
+    }
+
+    pub fn incomplete(self) -> bool {
+        self.more || self.failed
+    }
+}
+
+#[derive(Clone, Copy, PartialEq, Eq)]
+enum Refresh {
+    Loading,
+    Done,
+    Failed,
 }
 
 struct RecentCandidate {

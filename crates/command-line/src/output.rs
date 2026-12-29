@@ -59,15 +59,26 @@ impl Printer {
                 if crate::offline::answered() {
                     list["offline"] = json!(true);
                 }
+                if crate::client::incomplete() {
+                    list["incomplete"] = json!(true);
+                }
                 writeln!(std::io::stdout(), "{list}")?;
             }
             Format::Text | Format::Jsonl => {
                 if let Some(cursor) = next_cursor {
                     eprintln!("more with --cursor {cursor}, or everything with --all");
                 }
+                if crate::client::incomplete() {
+                    eprintln!("newer messages can be missing, Teams did not answer: list again");
+                }
             }
         }
         Ok(())
+    }
+
+    #[cfg(test)]
+    pub fn is_empty(&self) -> bool {
+        self.held.is_empty()
     }
 
     /// Ends a list that failed on the way. Other formats have written their items already.
