@@ -2408,7 +2408,8 @@ impl Commands {
             };
             let page = self.tools.recent_page(params).await;
             let (page, refreshed) = page.map_err(Failure::from_tool)?;
-            if !refreshed.more || tokio::time::Instant::now() >= deadline {
+            let goes_on = refreshed.more && refreshed.loaded;
+            if !goes_on || tokio::time::Instant::now() >= deadline {
                 break (page, refreshed);
             }
         };

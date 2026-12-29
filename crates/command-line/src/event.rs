@@ -82,7 +82,10 @@ async fn watch(
         let timeout = match first_came {
             // The first answer comes at once and says from where on.
             _ if since.is_null() => Some(0),
-            Some(_) if once => Some(quiet),
+            Some(first) if once => {
+                let left = LONGEST_TALK.saturating_sub(first.elapsed());
+                Some(quiet.min(left.as_secs()))
+            }
             _ => None,
         };
         let mut asked = filter.clone();
