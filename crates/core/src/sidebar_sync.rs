@@ -129,13 +129,6 @@ impl<R: Remote> SyncEngine<R> {
         })
     }
 
-    fn note_chat_changes(&self, chats: &[graph::Chat]) {
-        let changes = chats
-            .iter()
-            .filter_map(|chat| Some((chat.id.clone(), chat.last_change_date_time?)));
-        self.chat_changes.lock().unwrap().extend(changes);
-    }
-
     /// The listed chats in which a message was written, edited, deleted or reacted to after
     /// `since`, by the last listing.
     pub fn chats_changed_since(&self, since: DateTime<Utc>) -> HashSet<String> {
@@ -201,13 +194,19 @@ impl<R: Remote> SyncEngine<R> {
         let first_listed = first_page.as_ref().map_or(&[][..], |page| &page.items[..]);
         self.drop_chats_hidden_by_chatsvc(states.as_deref(), first_listed)?;
         let mut page = first_page?;
+        let newest_known = (self.chat_changes.lock().unwrap().values().max()).copied();
+        let mut changes = Vec::new();
         loop {
             self.resolve_bot_partners(&page.items, &my_user_id).await;
             refresh.pages += 1;
             refresh.fetched += page.items.len();
             let (mut records, hidden) = self.split_page(&page, &my_user_id, asked)?;
             self.keep_set_pictures(&mut records);
-            self.note_chat_changes(&page.items);
+            let changed = |chat: &graph::Chat| Some((chat.id.clone(), chat.last_change_date_time?));
+            changes.extend(page.items.iter().filter_map(changed));
+            // An edit moves no last message, so `any_changed` does not see it.
+            let sorted_by = page.items.last().and_then(|chat| chat.sorted_by_date_time);
+            let more_edits = newest_known.is_some() && sorted_by > newest_known;
             let any_changed = self.any_chat_changed(&records)?;
             self.store.upsert_chats(&records)?;
             self.store_external_people().await?;
@@ -217,7 +216,7 @@ impl<R: Remote> SyncEngine<R> {
                 self.apply_known_mutes(&records)?;
             }
             kept_ids.extend(records.iter().map(|record| record.id.clone()));
-            let wants_more = full || any_changed;
+            let wants_more = full || any_changed || more_edits;
             let within_limit = refresh.fetched < self.config.chat_limit;
             let is_last = page.next_link.is_none() || !wants_more || !within_limit;
             // After the last page of a full read the notes chat may take a request of its own.
@@ -234,6 +233,8 @@ impl<R: Remote> SyncEngine<R> {
             }
             page = self.remote.chats_at(&link).await?;
         }
+        // Not before all pages were read: a failed read has to look at the same ones again.
+        self.chat_changes.lock().unwrap().extend(changes);
         if let Some(native) = self.remote.native_cache() {
             native.refresh_saved_profiles();
         }

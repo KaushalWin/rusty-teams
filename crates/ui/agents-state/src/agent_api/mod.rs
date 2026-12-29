@@ -352,11 +352,18 @@ fn read_missed(app: &Entity<AppState>, since: DateTime<Utc>, quiet: bool, cx: &m
         let (read, since) = api.connection.read_started(since, quiet);
         let (source, hub, store) = (api.source.clone(), api.hub.clone(), api.store.clone());
         let (reading, stop) = runtime::spawn_abortable(async move {
-            let load = |ids| {
+            let load = |ids: Vec<String>| {
                 let source = source.clone();
                 async move {
-                    let read = mcp::TeamsSource::refresh_recent(source.as_ref(), ids);
-                    read.await.is_ok()
+                    let mut failed = Vec::new();
+                    for id in ids {
+                        let asked = vec![id.clone()];
+                        let read = mcp::TeamsSource::refresh_recent(source.as_ref(), asked);
+                        if read.await.is_err() {
+                            failed.push(id);
+                        }
+                    }
+                    failed
                 }
             };
             let changed = |since| source.chats_changed_since(since);
