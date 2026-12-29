@@ -243,9 +243,10 @@ mod tests {
     async fn what_came_before_the_app_closed_is_not_lost() {
         let (client, app) = app(vec![answer(1, "b")]);
         let mut printer = Printer::new(Format::Json);
+        let filter = json!({});
         let ended = watch(
             &client,
-            &json!({}),
+            &filter,
             json!("a"),
             true,
             7,
