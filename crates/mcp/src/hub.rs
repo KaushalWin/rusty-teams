@@ -2497,6 +2497,13 @@ impl AgentHub {
         &self.epoch
     }
 
+    /// Whether events after `since` are gone, or it is no position of this process at all.
+    pub(crate) fn events_gone(&self, since: u64) -> bool {
+        let state = self.lock();
+        let oldest = state.events.front();
+        since > state.last_seq || oldest.is_some_and(|first| first.seq > since.saturating_add(1))
+    }
+
     /// Events after `since` with their strict visibility, plus whether the ring buffer had
     /// already dropped events the caller asked for. Events with a failed lookup are returned as
     /// `Unknown` so the subscription can decide whether they are in scope. `writers` narrows
