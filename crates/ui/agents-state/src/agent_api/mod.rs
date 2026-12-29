@@ -27,6 +27,7 @@ use mcp::{
 use store::Store;
 
 use crate::app_state::{AppEvent, AppState, CaptionLine};
+use crate::backend::LiveState;
 use crate::runtime;
 pub use app_requests::AppControl;
 use pending::PendingProposal;
@@ -268,6 +269,7 @@ pub fn watch(app: &Entity<AppState>, cx: &mut App) {
     cx.subscribe(app, |app, event: &AppEvent, cx| match event {
         AppEvent::EngineReady | AppEvent::PersonalSessionChanged => session_ready(&app, cx),
         AppEvent::Call => expire_call_changes(&app, cx),
+        AppEvent::Status => live_changed(&app, cx),
         AppEvent::Messages(chat_id) => personal_chat_changed(&app, chat_id, cx),
         AppEvent::Outbox {
             posted: Some(sent), ..
@@ -312,6 +314,26 @@ fn personal_chat_changed(app: &Entity<AppState>, chat_id: &str, cx: &mut App) {
             my_id.as_deref(),
         );
     });
+}
+
+/// None while a connect is under way: it says neither that updates arrive nor that they stopped.
+fn updates_arrive(live: LiveState) -> Option<bool> {
+    match live {
+        LiveState::Live | LiveState::MessageLoss => Some(true),
+        LiveState::Reconnecting | LiveState::Failed => Some(false),
+        LiveState::Off | LiveState::Connecting => None,
+    }
+}
+
+fn live_changed(app: &Entity<AppState>, cx: &mut App) {
+    let state = app.read(cx);
+    // The hub belongs to the home org.
+    if !owns_store(&state.store, cx) {
+        return;
+    }
+    if let (Some(up), Some(api)) = (updates_arrive(state.live), handle(cx)) {
+        api.read(cx).hub.live_connection(up);
+    }
 }
 
 fn expire_call_changes(app: &Entity<AppState>, cx: &mut App) {

@@ -716,6 +716,14 @@ pub enum ExtraEvent {
     MessageDeleted,
     OwnMessage,
     LateMessage,
+    ConnectionChanged,
+}
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize)]
+#[serde(rename_all = "snake_case")]
+pub enum LiveConnection {
+    Lost,
+    Restored,
 }
 
 #[derive(Debug, Clone, PartialEq, Eq, Serialize)]
@@ -795,6 +803,10 @@ pub enum EventKind {
         own: bool,
         sent_at: DateTime<Utc>,
         preview: String,
+    },
+    /// Live updates from Teams stopped or work again.
+    ConnectionChanged {
+        state: LiveConnection,
     },
     /// A message that was on its way out waits for the user after all.
     ProposalHeld {
@@ -893,7 +905,7 @@ fn events_readable(store: &Store, policy: &AgentPolicy, conversation_id: &str) -
 
 impl EventKind {
     /// The names of the kinds, as `type` in JSON.
-    pub const TYPES: [&'static str; 16] = [
+    pub const TYPES: [&'static str; 17] = [
         "new_message",
         "user_typing",
         "user_sent",
@@ -910,6 +922,7 @@ impl EventKind {
         "message_deleted",
         "own_message",
         "late_message",
+        "connection_changed",
     ];
 
     /// The name an agent has to ask for to get this event. None for the events everybody gets.
@@ -919,6 +932,7 @@ impl EventKind {
             EventKind::MessageDeleted { .. } => Some(ExtraEvent::MessageDeleted),
             EventKind::OwnMessage { .. } => Some(ExtraEvent::OwnMessage),
             EventKind::LateMessage { .. } => Some(ExtraEvent::LateMessage),
+            EventKind::ConnectionChanged { .. } => Some(ExtraEvent::ConnectionChanged),
             _ => None,
         }
     }
@@ -933,7 +947,8 @@ impl EventKind {
             EventKind::FreeWritingChanged {
                 closes_access: true,
                 ..
-            } => policy.enabled,
+            }
+            | EventKind::ConnectionChanged { .. } => policy.enabled,
             other => events_readable(store, policy, other.conversation_id()),
         }
     }
@@ -947,7 +962,8 @@ impl EventKind {
             EventKind::FreeWritingChanged {
                 closes_access: true,
                 ..
-            } => Ok(policy.enabled),
+            }
+            | EventKind::ConnectionChanged { .. } => Ok(policy.enabled),
             other => conversation_access(store, policy, other.conversation_id()),
         }
     }
@@ -965,7 +981,9 @@ impl EventKind {
 
     pub fn conversation_id(&self) -> &str {
         match self {
-            EventKind::MeetingResolved { .. } | EventKind::ChangeResolved { .. } => "",
+            EventKind::MeetingResolved { .. }
+            | EventKind::ChangeResolved { .. }
+            | EventKind::ConnectionChanged { .. } => "",
             EventKind::NewMessage {
                 conversation_id, ..
             }
@@ -1117,6 +1135,8 @@ pub enum UiEvent {
 
 #[derive(Default)]
 struct HubState {
+    /// None until the first connect.
+    live: Option<bool>,
     store: Option<Arc<Store>>,
     policy: AgentPolicy,
     pending: HashMap<String, Proposal>,
@@ -2508,6 +2528,24 @@ impl AgentHub {
 
     pub fn clear_captions(&self, conversation_id: &str) {
         self.lock().captions.remove(conversation_id);
+    }
+
+    /// Whether live updates from Teams arrive. The first connect after the start is no news.
+    pub fn live_connection(&self, up: bool) {
+        let mut state = self.lock();
+        let kind = match (state.live, up) {
+            (Some(true), false) => LiveConnection::Lost,
+            (Some(false), true) => LiveConnection::Restored,
+            (None, true) => {
+                state.live = Some(true);
+                return;
+            }
+            _ => return,
+        };
+        state.live = Some(up);
+        push_event(&mut state, EventKind::ConnectionChanged { state: kind });
+        drop(state);
+        self.wake.notify_waiters();
     }
 
     pub fn user_typing(&self, conversation_id: &str) {
@@ -5204,6 +5242,27 @@ mod tests {
             serde_json::to_value(&events[0]).unwrap()["type"],
             "own_message"
         );
+    }
+
+    #[tokio::test]
+    async fn only_a_change_of_the_connection_is_reported() {
+        let (hub, _events, _store) = hub_with(open_policy());
+        let short = Duration::from_millis(30);
+        let include = [ExtraEvent::ConnectionChanged];
+        for up in [false, true, true, false, false, true] {
+            hub.live_connection(up);
+        }
+        let (events, _) = hub.wait_events_including(Some(0), short, &include).await;
+        let states: Vec<_> = events
+            .iter()
+            .map(|event| serde_json::to_value(event).unwrap()["state"].clone())
+            .collect();
+        assert_eq!(states, ["lost", "restored"]);
+        assert!(hub.wait_events(Some(0), short).await.0.is_empty());
+
+        hub.set_policy(AgentPolicy::default());
+        let (events, _) = hub.wait_events_including(Some(0), short, &include).await;
+        assert!(events.is_empty(), "MCP is off");
     }
 
     #[tokio::test]
