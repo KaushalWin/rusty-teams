@@ -723,9 +723,9 @@ pub enum ExtraEvent {
 #[serde(rename_all = "snake_case")]
 pub enum LiveConnection {
     Lost,
-    /// It works again and the messages written meanwhile were read.
+    /// It works again, and the app read the messages written meanwhile.
     Restored,
-    /// Teams dropped updates while the connection stayed up.
+    /// Teams dropped updates while the connection stayed up. The app read their messages.
     MessagesMissed,
 }
 

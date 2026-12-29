@@ -275,7 +275,7 @@ pub fn watch(app: &Entity<AppState>, cx: &mut App) {
         AppEvent::EngineReady | AppEvent::PersonalSessionChanged => session_ready(&app, cx),
         AppEvent::Call => expire_call_changes(&app, cx),
         AppEvent::Status => live_changed(&app, cx),
-        AppEvent::ChatListRead { full } => chat_list_read(&app, *full, cx),
+        AppEvent::MissedUpdates(since) => read_missed(&app, *since, cx),
         AppEvent::Messages(chat_id) => personal_chat_changed(&app, chat_id, cx),
         AppEvent::Outbox {
             posted: Some(sent), ..
@@ -333,46 +333,28 @@ fn live_changed(app: &Entity<AppState>, cx: &mut App) {
         return;
     };
     api.update(cx, |api, _| {
-        if live == api.last_live {
-            return;
-        }
-        api.last_live = live;
-        if let Some(state) = api.connection.live_changed(live, Utc::now()) {
-            api.hub.connection_changed(state);
+        // Other changes of the status come here too.
+        if std::mem::replace(&mut api.last_live, live) != live && api.connection.live_changed(live)
+        {
+            api.hub.connection_changed(LiveConnection::Lost);
         }
     });
 }
 
-/// Reads what was written while the connection was down, then tells the agents that it is back.
-fn chat_list_read(app: &Entity<AppState>, full: bool, cx: &mut App) {
+/// Reads the messages that no live update told about, then tells the agents.
+fn read_missed(app: &Entity<AppState>, since: DateTime<Utc>, cx: &mut App) {
     let Some(api) = home_api(app, cx) else {
         return;
     };
-    let Some(since) = api.update(cx, |api, _| api.connection.synced(full)) else {
-        return;
-    };
-    let (source, hub, store) = {
-        let api = api.read(cx);
-        (api.source.clone(), api.hub.clone(), api.store.clone())
-    };
-    let read = runtime::spawn(async move {
-        let policy = hub.policy();
-        if !policy.enabled {
-            return;
-        }
-        let ids = tokio::task::spawn_blocking(move || {
-            connection::conversations_to_read(&store, &policy, since)
-        })
-        .await
-        .unwrap_or_default();
-        let _ = mcp::TeamsSource::refresh_recent(source.as_ref(), ids).await;
-    });
-    api.update(cx, |_, cx| {
+    api.update(cx, |api, cx| {
+        let read = api.connection.read_started();
+        let (source, hub, store) = (api.source.clone(), api.hub.clone(), api.store.clone());
+        let reading = runtime::spawn(connection::read_missed(source, hub, store, since));
         cx.spawn(async move |api, cx| {
-            let _ = read.await;
+            let _ = reading.await;
             api.update(cx, |api, _| {
-                if api.connection.caught_up() {
-                    api.hub.connection_changed(LiveConnection::Restored);
+                if let Some(state) = api.connection.read_ended(read) {
+                    api.hub.connection_changed(state);
                 }
             })
             .ok();

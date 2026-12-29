@@ -146,6 +146,9 @@ pub enum BackendEvent {
         at: DateTime<Utc>,
         full: bool,
     },
+    /// The chat list was read after live updates were missed, since this time. The messages of its
+    /// chats were not.
+    MissedUpdates(DateTime<Utc>),
     /// `None` when the sync is over, also after an error or a stop.
     SyncProgress(Option<SyncProgress>),
     LiveRetry(Arc<Notify>),
@@ -212,6 +215,7 @@ impl BackendEvent {
             BackendEvent::Live(_) => "Live".into(),
             BackendEvent::Typing(_) => "Typing".into(),
             BackendEvent::Synced { .. } => "Synced".into(),
+            BackendEvent::MissedUpdates(_) => "MissedUpdates".into(),
             BackendEvent::SyncProgress(_) => "SyncProgress".into(),
             BackendEvent::LiveRetry(_) => "LiveRetry".into(),
             BackendEvent::Orgs(_) => "Orgs".into(),
@@ -868,6 +872,7 @@ impl OrgBackend {
         let live_refused = Arc::new(AtomicBool::new(false));
         let live = Arc::new(AtomicBool::new(false));
         let first_read_started = Arc::new(AtomicBool::new(false));
+        let missed = Arc::new(MissedSince::default());
         let network_back = Arc::new(Notify::new());
         // The banner's retry and a finished sign-in reconnect everything at once, not only live updates.
         let reconnect = Arc::new(Notify::new());
@@ -891,6 +896,7 @@ impl OrgBackend {
             live_refused.clone(),
             live.clone(),
             first_read_started.clone(),
+            missed.clone(),
             network_back.clone(),
             home.renewal.clone(),
             crate::wake::subscribe(),
@@ -916,6 +922,7 @@ impl OrgBackend {
             live_refused,
             live,
             first_read_started,
+            missed,
             network_back,
             home.renewal,
         )
@@ -1120,6 +1127,7 @@ async fn refresh_loop(
     live_refused: Arc<AtomicBool>,
     live: Arc<AtomicBool>,
     first_read_started: Arc<AtomicBool>,
+    missed: Arc<MissedSince>,
     network_back: Arc<Notify>,
     renewal: Arc<RenewalWait>,
 ) {
@@ -1158,6 +1166,8 @@ async fn refresh_loop(
         let started = Instant::now();
         // Before the read: a live connect from here on may come after the chat list snapshot.
         first_read_started.store(true, Ordering::SeqCst);
+        // Before the read as well: only a list read after the connect shows all that was missed.
+        let missed_since = missed.take();
         let read = match resync {
             Resync::Full => engine.refresh_sidebar().await,
             Resync::Chats => engine.refresh_recent_sidebar().await,
@@ -1198,6 +1208,9 @@ async fn refresh_loop(
                     at: Utc::now(),
                     full: false,
                 });
+                if let Some(since) = missed_since {
+                    let _ = events.send(BackendEvent::MissedUpdates(since));
+                }
                 if resync == Resync::Chats {
                     clock.record(resync, started, true, false);
                     continue;
@@ -1255,6 +1268,9 @@ async fn refresh_loop(
             }
             Err(error) => {
                 clock.record(resync, started, false, false);
+                if let Some(since) = missed_since {
+                    missed.note(since);
+                }
                 sync_failing = true;
                 folder_login.sync_failed(&error.to_string());
                 if let Some((tenant, _)) = &open_guest
@@ -1316,6 +1332,7 @@ async fn realtime_loop(
     live_refused: Arc<AtomicBool>,
     live: Arc<AtomicBool>,
     first_read_started: Arc<AtomicBool>,
+    missed: Arc<MissedSince>,
     network_back: Arc<Notify>,
     renewal: Arc<RenewalWait>,
     mut wake_rx: tokio::sync::broadcast::Receiver<crate::wake::WakeEvent>,
@@ -1481,6 +1498,9 @@ async fn realtime_loop(
                             }
                             let read_started = first_read_started.load(Ordering::SeqCst);
                             if let Some(resync) = gap.resync_after(status.kind, read_started) {
+                                if resync == Resync::Full {
+                                    missed.note(gap.since.take().unwrap_or_else(Utc::now));
+                                }
                                 let _ = nudge.send(resync);
                             }
                             let _ = events.send(BackendEvent::Live(live_state_for(status.kind)));
@@ -1709,11 +1729,35 @@ fn live_after(kind: StatusKind, live: bool) -> bool {
 struct LiveGap {
     open: bool,
     connected: bool,
+    since: Option<DateTime<Utc>>,
+}
+
+/// Since when live updates were missed that no read of the chat list covers yet. The live loop
+/// notes it before it asks for the read, and the sync loop takes it when a read begins.
+#[derive(Debug, Default)]
+struct MissedSince(std::sync::Mutex<Option<DateTime<Utc>>>);
+
+impl MissedSince {
+    fn note(&self, since: DateTime<Utc>) {
+        let mut missed = self
+            .0
+            .lock()
+            .unwrap_or_else(|poisoned| poisoned.into_inner());
+        *missed = Some(missed.map_or(since, |known| known.min(since)));
+    }
+
+    fn take(&self) -> Option<DateTime<Utc>> {
+        self.0
+            .lock()
+            .unwrap_or_else(|poisoned| poisoned.into_inner())
+            .take()
+    }
 }
 
 impl LiveGap {
     fn lost(&mut self) {
         self.open = true;
+        self.since.get_or_insert_with(Utc::now);
     }
 
     /// The resync this status asks for: a full one after a connect that follows a loss, or a
@@ -2267,6 +2311,24 @@ mod tests {
         assert_eq!(clock.due(true, after(start, 360)), Some(Resync::Full));
         clock.record(Resync::Full, after(start, 360), true, true);
         assert_eq!(clock.due(true, after(start, 480)), None);
+    }
+
+    #[test]
+    fn missed_updates_keep_their_first_time_until_a_read_takes_them() {
+        let missed = MissedSince::default();
+        let at = |second| DateTime::from_timestamp(second, 0).unwrap();
+        assert_eq!(missed.take(), None);
+        missed.note(at(20));
+        missed.note(at(10));
+        missed.note(at(30));
+        assert_eq!(missed.take(), Some(at(10)));
+        assert_eq!(missed.take(), None);
+
+        let mut gap = LiveGap::default();
+        gap.lost();
+        let since = gap.since;
+        gap.lost();
+        assert!(since.is_some() && gap.since == since);
     }
 
     #[test]

@@ -1,8 +1,11 @@
 //! What a drop of the live connection means for the agents: they hear of it, and the messages
 //! written meanwhile are read once the connection is back. The app itself reads only the chat list.
 
+use std::sync::Arc;
+use std::time::Duration;
+
 use chrono::{DateTime, TimeDelta, Utc};
-use mcp::{AgentPolicy, ConversationKind, LiveConnection};
+use mcp::{AgentHub, AgentPolicy, ConversationKind, LiveConnection, TeamsSource};
 use store::Store;
 
 use crate::backend::LiveState;
@@ -10,62 +13,67 @@ use crate::backend::LiveState;
 /// A dead connection is noticed only after a while.
 const NOTICED_AFTER: TimeDelta = TimeDelta::minutes(5);
 const CHANNELS_TO_READ: usize = 20;
+/// The network often fails right after it came back.
+const RETRIES: [Duration; 2] = [Duration::from_secs(5), Duration::from_secs(30)];
 
 #[derive(Default)]
 pub struct ConnectionWatch {
     /// The agents were told that it is lost, and not yet that it is back.
     lost: bool,
-    up: bool,
-    /// Since when messages may be missing.
-    missing_since: Option<DateTime<Utc>>,
-    /// The chat list came from a read that may have begun before the connection was back, so the
-    /// next full one is looked at as well.
-    look_again: Option<DateTime<Utc>>,
-    restoring: bool,
+    /// Counts the reads of missed messages. A new read or a drop makes the ones before it outdated.
+    read: u64,
 }
 
 impl ConnectionWatch {
-    pub fn live_changed(&mut self, live: LiveState, now: DateTime<Utc>) -> Option<LiveConnection> {
-        match live {
-            LiveState::Live => {
-                self.up = true;
-                None
-            }
-            LiveState::MessageLoss => {
-                self.up = true;
-                self.missing_since.get_or_insert(now);
-                Some(LiveConnection::MessagesMissed)
-            }
-            LiveState::Reconnecting | LiveState::Failed => {
-                self.up = false;
-                self.restoring = false;
-                self.missing_since.get_or_insert(now);
-                (!std::mem::replace(&mut self.lost, true)).then_some(LiveConnection::Lost)
-            }
-            LiveState::Off | LiveState::Connecting => None,
+    /// Whether the agents have to hear that the connection is lost.
+    pub fn live_changed(&mut self, live: LiveState) -> bool {
+        if !matches!(live, LiveState::Reconnecting | LiveState::Failed) {
+            return false;
         }
+        self.read += 1;
+        !std::mem::replace(&mut self.lost, true)
     }
 
-    /// The chat list was read. Returns since when the messages have to be read.
-    pub fn synced(&mut self, full: bool) -> Option<DateTime<Utc>> {
-        if !self.up {
+    pub fn read_started(&mut self) -> u64 {
+        self.read += 1;
+        self.read
+    }
+
+    /// What the agents have to hear once this read is over.
+    pub fn read_ended(&mut self, read: u64) -> Option<LiveConnection> {
+        if read != self.read {
             return None;
         }
-        if let Some(since) = self.missing_since.take() {
-            self.look_again = (!full).then_some(since);
-            self.restoring = self.lost;
-            return Some(since);
-        }
-        if full { self.look_again.take() } else { None }
+        Some(if std::mem::take(&mut self.lost) {
+            LiveConnection::Restored
+        } else {
+            LiveConnection::MessagesMissed
+        })
     }
+}
 
-    /// The messages were read. False when the agents need no word, or it is lost again.
-    pub fn caught_up(&mut self) -> bool {
-        let restored = std::mem::take(&mut self.restoring);
-        if restored {
-            self.lost = false;
+/// A conversation that still fails after the retries does not hold back the others or the event.
+pub async fn read_missed(
+    source: Arc<impl TeamsSource + 'static>,
+    hub: Arc<AgentHub>,
+    store: Arc<Store>,
+    since: DateTime<Utc>,
+) {
+    let mut retries = RETRIES.into_iter();
+    loop {
+        // Again on a retry: what was read is left out, and the user can have changed the access.
+        let (hub, store) = (hub.clone(), store.clone());
+        let wanted = tokio::task::spawn_blocking(move || {
+            conversations_to_read(&store, &hub.policy(), since)
+        });
+        let read = source.refresh_recent(wanted.await.unwrap_or_default());
+        if read.await.is_ok() {
+            return;
         }
-        restored
+        let Some(wait) = retries.next() else {
+            return;
+        };
+        tokio::time::sleep(wait).await;
     }
 }
 
@@ -125,45 +133,36 @@ mod tests {
     #[test]
     fn a_drop_is_told_once_and_ends_after_the_messages_were_read() {
         let mut watch = ConnectionWatch::default();
-        assert_eq!(watch.live_changed(LiveState::Connecting, at(0)), None);
-        assert_eq!(watch.live_changed(LiveState::Live, at(0)), None);
-        assert_eq!(watch.synced(true), None, "the first connect is no news");
-
-        let lost = watch.live_changed(LiveState::Reconnecting, at(1));
-        assert_eq!(lost, Some(LiveConnection::Lost));
-        assert_eq!(watch.live_changed(LiveState::Connecting, at(2)), None);
-        assert_eq!(watch.live_changed(LiveState::Failed, at(2)), None);
-        assert_eq!(watch.synced(true), None, "still down");
-
-        assert_eq!(watch.live_changed(LiveState::Live, at(3)), None);
-        assert_eq!(watch.synced(false), Some(at(1)));
-        assert!(watch.caught_up());
-        assert_eq!(watch.synced(true), Some(at(1)), "looked at once more");
-        assert!(!watch.caught_up());
-        assert_eq!(watch.synced(true), None);
+        assert!(!watch.live_changed(LiveState::Connecting));
+        assert!(!watch.live_changed(LiveState::Live));
+        assert!(watch.live_changed(LiveState::Reconnecting));
+        assert!(!watch.live_changed(LiveState::Connecting));
+        assert!(!watch.live_changed(LiveState::Failed));
+        assert!(!watch.live_changed(LiveState::Live));
+        let read = watch.read_started();
+        assert_eq!(watch.read_ended(read), Some(LiveConnection::Restored));
+        assert!(watch.live_changed(LiveState::Reconnecting), "a new drop");
     }
 
     #[test]
-    fn a_second_drop_while_reading_keeps_it_lost() {
+    fn only_the_read_after_the_last_drop_ends_it() {
         let mut watch = ConnectionWatch::default();
-        watch.live_changed(LiveState::Failed, at(0));
-        watch.live_changed(LiveState::Live, at(1));
-        assert_eq!(watch.synced(true), Some(at(0)));
-        assert_eq!(watch.live_changed(LiveState::Reconnecting, at(2)), None);
-        assert!(!watch.caught_up());
-        watch.live_changed(LiveState::Live, at(3));
-        assert_eq!(watch.synced(true), Some(at(2)));
-        assert!(watch.caught_up());
+        watch.live_changed(LiveState::Failed);
+        let first = watch.read_started();
+        assert!(!watch.live_changed(LiveState::Reconnecting));
+        let second = watch.read_started();
+        assert_eq!(watch.read_ended(first), None);
+        assert_eq!(watch.read_ended(second), Some(LiveConnection::Restored));
     }
 
     #[test]
-    fn dropped_updates_on_a_working_connection_are_read_too() {
+    fn every_loss_on_a_working_connection_is_told() {
         let mut watch = ConnectionWatch::default();
-        watch.live_changed(LiveState::Live, at(0));
-        let missed = watch.live_changed(LiveState::MessageLoss, at(1));
-        assert_eq!(missed, Some(LiveConnection::MessagesMissed));
-        assert_eq!(watch.synced(true), Some(at(1)));
-        assert!(!watch.caught_up(), "it was never lost");
+        for _ in 0..2 {
+            assert!(!watch.live_changed(LiveState::MessageLoss));
+            let read = watch.read_started();
+            assert_eq!(watch.read_ended(read), Some(LiveConnection::MessagesMissed));
+        }
     }
 
     #[test]

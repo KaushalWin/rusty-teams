@@ -178,10 +178,8 @@ pub enum AppEvent {
         video: bool,
     },
     StatusMessage,
-    /// The chat list was read from Teams, with `full` the folders as well.
-    ChatListRead {
-        full: bool,
-    },
+    /// Live updates were missed since this time, and the chat list was read after it.
+    MissedUpdates(DateTime<Utc>),
     /// The session is there and `engine` is set.
     EngineReady,
     PersonalSessionChanged,
@@ -3832,7 +3830,6 @@ impl AppState {
                 }
                 let first = self.last_sync.is_none();
                 self.last_sync = Some(at);
-                cx.emit(AppEvent::ChatListRead { full });
                 if !first {
                     return;
                 }
@@ -3840,6 +3837,7 @@ impl AppState {
                 self.refresh_reminders(cx);
                 cx.emit(AppEvent::Status);
             }
+            BackendEvent::MissedUpdates(since) => cx.emit(AppEvent::MissedUpdates(since)),
             BackendEvent::SyncProgress(progress) => {
                 if self.sync_progress != progress {
                     self.sync_progress = progress;
