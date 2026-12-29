@@ -1,6 +1,7 @@
 //! What a drop of the live connection means for the agents: they hear of it, and the messages
 //! written meanwhile are read once the connection is back. The app itself reads only the chat list.
 
+use std::collections::HashSet;
 use std::sync::Arc;
 use std::time::Duration;
 
@@ -75,21 +76,23 @@ impl ConnectionWatch {
     }
 }
 
-/// `read` loads the newest messages of these conversations and says whether all of it worked. One
-/// that still fails after the retries does not hold back the others or the event.
+/// `changed` names the chats with a change after a time, also by an edit or a deletion. `read` loads
+/// the newest messages of these conversations and says whether all of it worked. One that still fails after the retries does not hold back the others or the event.
 pub async fn read_missed<R: Future<Output = bool>>(
     hub: Arc<AgentHub>,
     store: Arc<Store>,
     since: DateTime<Utc>,
     retries: &[Duration],
+    changed: impl Fn(DateTime<Utc>) -> HashSet<String>,
     read: impl Fn(Vec<String>) -> R,
 ) {
     let mut retries = retries.iter();
     loop {
         // Again on a retry: what was read is left out, and the user can have changed the access.
         let (hub, store) = (hub.clone(), store.clone());
+        let changed = changed(since - MARGIN);
         let wanted = tokio::task::spawn_blocking(move || {
-            conversations_to_read(&store, &hub.policy(), since)
+            conversations_to_read(&store, &hub.policy(), since, &changed)
         });
         let wanted = wanted.await.unwrap_or_default();
         if wanted.is_empty() || read(wanted).await {
@@ -102,9 +105,15 @@ pub async fn read_missed<R: Future<Output = bool>>(
     }
 }
 
-/// The allowed conversations with a newer message than their last sync got, by the list just read.
+/// The allowed conversations with a newer message than their last sync got, by the list just read,
+/// and those of `changed`.
 /// The newest stored message does not count: a sent one is stored without those before it.
-fn conversations_to_read(store: &Store, policy: &AgentPolicy, since: DateTime<Utc>) -> Vec<String> {
+fn conversations_to_read(
+    store: &Store,
+    policy: &AgentPolicy,
+    since: DateTime<Utc>,
+    changed: &HashSet<String>,
+) -> Vec<String> {
     let since = since - MARGIN;
     let chats = store.recent_chats(usize::MAX >> 1).unwrap_or_default();
     let chats = chats.into_iter().map(|chat| {
@@ -122,12 +131,14 @@ fn conversations_to_read(store: &Store, policy: &AgentPolicy, since: DateTime<Ut
     });
     chats
         .chain(channels)
-        .filter(|(kind, id, last)| {
-            last.is_some_and(|last| last > since) && policy.can_read(*kind, id)
-        })
+        .filter(|(kind, id, _)| policy.can_read(*kind, id))
         .filter(|(_, id, last)| {
-            let synced = store.sync_state(id).ok().flatten();
-            *last > synced.and_then(|state| state.newest_seen)
+            if changed.contains(id) {
+                return true;
+            }
+            let synced = || store.sync_state(id).ok().flatten();
+            last.is_some_and(|last| last > since)
+                && *last > synced().and_then(|state| state.newest_seen)
         })
         .map(|(_, id, _)| id)
         .collect()
@@ -233,6 +244,7 @@ mod tests {
                 store.clone(),
                 at(0),
                 &[Duration::ZERO; 2],
+                |_| HashSet::new(),
                 |ids| {
                     assert_eq!(ids, ["missed"]);
                     count.set(count.get() + 1);
@@ -290,7 +302,14 @@ mod tests {
             chats: Access::Selected(allowed.into()),
             ..AgentPolicy::default()
         };
-        assert_eq!(conversations_to_read(&store, &policy, at(60)), ["missed"]);
+        let none = HashSet::new();
+        let wanted = conversations_to_read(&store, &policy, at(60), &none);
+        assert_eq!(wanted, ["missed"]);
+        // An edit or a deletion moves no last message.
+        let changed = ["quiet", "secret"].map(str::to_owned).into();
+        let mut wanted = conversations_to_read(&store, &policy, at(60), &changed);
+        wanted.sort();
+        assert_eq!(wanted, ["missed", "quiet"]);
 
         let team = TeamRecord {
             id: "team".to_owned(),
@@ -312,7 +331,7 @@ mod tests {
             channels: Access::Selected(["posts".to_owned()].into()),
             ..policy
         };
-        let wanted = conversations_to_read(&store, &policy, at(60));
+        let wanted = conversations_to_read(&store, &policy, at(60), &none);
         assert_eq!(wanted, ["missed", "posts"]);
     }
 }

@@ -359,7 +359,9 @@ fn read_missed(app: &Entity<AppState>, since: DateTime<Utc>, quiet: bool, cx: &m
                     read.await.is_ok()
                 }
             };
-            connection::read_missed(hub, store, since, &connection::RETRIES, load).await;
+            let changed = |since| source.chats_changed_since(since);
+            let retries = &connection::RETRIES;
+            connection::read_missed(hub, store, since, retries, changed, load).await;
         });
         // The new read looks for all that the one before it did.
         if let Some(outdated) = api.reading_missed.replace(stop) {

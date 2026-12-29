@@ -129,6 +129,21 @@ impl<R: Remote> SyncEngine<R> {
         })
     }
 
+    fn note_chat_changes(&self, chats: &[graph::Chat]) {
+        let changes = chats
+            .iter()
+            .filter_map(|chat| Some((chat.id.clone(), chat.last_change_date_time?)));
+        self.chat_changes.lock().unwrap().extend(changes);
+    }
+
+    /// The listed chats in which a message was written, edited, deleted or reacted to after
+    /// `since`, by the last listing.
+    pub fn chats_changed_since(&self, since: DateTime<Utc>) -> HashSet<String> {
+        let changes = self.chat_changes.lock().unwrap();
+        let after = changes.iter().filter(|(_, at)| **at > since);
+        after.map(|(id, _)| id.clone()).collect()
+    }
+
     /// Lets the window show the stored chats while the rest of the read goes on.
     async fn show_chats_so_far(&self, steps: &SidebarSteps) {
         let first = !steps.chats_shown.swap(true, Ordering::Relaxed);
@@ -192,6 +207,7 @@ impl<R: Remote> SyncEngine<R> {
             refresh.fetched += page.items.len();
             let (mut records, hidden) = self.split_page(&page, &my_user_id, asked)?;
             self.keep_set_pictures(&mut records);
+            self.note_chat_changes(&page.items);
             let any_changed = self.any_chat_changed(&records)?;
             self.store.upsert_chats(&records)?;
             self.store_external_people().await?;

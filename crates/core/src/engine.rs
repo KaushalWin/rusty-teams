@@ -174,6 +174,8 @@ pub struct SyncEngine<R: Remote = Graph> {
     /// Group pictures this app just set, by chat id: a chat listing fetched before the change landed
     /// would otherwise put the old picture back.
     pub(crate) set_pictures: Mutex<HashMap<String, (String, std::time::Instant)>>,
+    /// When a message of each listed chat last changed, by the last listing.
+    pub(crate) chat_changes: Mutex<HashMap<String, DateTime<Utc>>>,
     pub(crate) confirmed_reads: Mutex<crate::confirmed_reads::ConfirmedReads>,
     /// Apart from the chats: their listing is another request and may lag behind chatsvc.
     pub(crate) confirmed_channel_reads: Mutex<crate::confirmed_reads::ConfirmedReads>,
@@ -261,6 +263,7 @@ impl<R: Remote> SyncEngine<R> {
             rc_read_at: Mutex::new(HashMap::new()),
             rc_in_flight: Mutex::new(HashSet::new()),
             set_pictures: Mutex::new(HashMap::new()),
+            chat_changes: Mutex::default(),
             confirmed_reads: Mutex::default(),
             confirmed_channel_reads: Mutex::default(),
             posted_scheduled: Mutex::default(),

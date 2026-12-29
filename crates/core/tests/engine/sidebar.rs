@@ -133,6 +133,20 @@ async fn a_recent_refresh_keeps_what_only_the_full_one_lists() {
     assert_eq!(mentions(), 0);
 }
 #[tokio::test]
+async fn a_listing_says_which_chats_changed_without_a_new_message() {
+    let fake = Arc::new(Fake::default());
+    let changed = |id: &str, minute: i64| graph::Chat {
+        last_change_date_time: Some(base() + Duration::minutes(minute)),
+        ..chat(id, Some("Planning"), 5, 5, ME, false)
+    };
+    *fake.chats.lock().unwrap() = vec![changed(CHAT, 20), changed("19:quiet@thread.v2", 5)];
+    let engine = engine_with(&fake, SyncConfig::default());
+    engine.refresh_sidebar().await.unwrap();
+    let since = engine.chats_changed_since(base() + Duration::minutes(10));
+    assert_eq!(since, [CHAT.to_owned()].into());
+}
+
+#[tokio::test]
 async fn refresh_sidebar_marks_muted_chats_and_keeps_flags_when_the_lookup_fails() {
     let fake = Arc::new(Fake::default());
     *fake.chats.lock().unwrap() = vec![chat(CHAT, Some("Planning"), 5, 5, ME, false)];
