@@ -341,7 +341,7 @@ pub struct AppState {
     pub(crate) login_ended: bool,
     pub live: LiveState,
     pub last_sync: Option<DateTime<Utc>>,
-    /// Live updates broke off, and the chat list was not read since they came back.
+    /// Messages may have been missed, and no read of the chat list has made up for it yet.
     behind: bool,
     pub sync_progress: Option<crate::backend::SyncProgress>,
     pub mode: Mode,
@@ -703,15 +703,21 @@ impl AppState {
     ///
     /// Use for state changes that filtered views (chat, list, shell, …) must see.
     /// Keep plain `cx.notify()` for presence, typing, and call timers/chrome.
+    pub fn changed(&mut self, cx: &mut Context<Self>) {
+        cx.emit(AppEvent::Refresh);
+        cx.notify();
+    }
+
     /// Whether the app knows which chats have newer messages: not before the first sync, nor from a
-    /// break of the live updates until the next sync after it.
+    /// break of the connection until a sync made up for it.
     pub fn knows_what_is_new(&self) -> bool {
         self.last_sync.is_some() && !self.behind
     }
 
-    pub fn changed(&mut self, cx: &mut Context<Self>) {
-        cx.emit(AppEvent::Refresh);
-        cx.notify();
+    fn fall_behind(&mut self, cx: &mut Context<Self>) {
+        if !std::mem::replace(&mut self.behind, true) {
+            cx.emit(AppEvent::Status);
+        }
     }
 
     /// Account settings read once at start; read again when the connection comes back after one failed.
@@ -3536,6 +3542,10 @@ impl AppState {
                 self.diagnostics
                     .record(format!("connection: {connection:?}"));
                 let came_online = connection == ConnectionState::Online;
+                self.behind |= !matches!(
+                    connection,
+                    ConnectionState::Online | ConnectionState::Connecting
+                );
                 self.connection = connection;
                 if self.connection == ConnectionState::Online {
                     // The account that signed in works: the next refusal may retry SSO off again.
@@ -3770,11 +3780,17 @@ impl AppState {
             }
             BackendEvent::Typing(event) => self.apply_typing(event, cx),
             BackendEvent::Live(live) => {
+                // Before the comparison: a second message loss in a row is a new gap.
+                if matches!(
+                    live,
+                    LiveState::Reconnecting | LiveState::Failed | LiveState::MessageLoss
+                ) {
+                    self.fall_behind(cx);
+                }
                 if self.live == live {
                     return;
                 }
                 self.live = live;
-                self.behind |= matches!(live, LiveState::Reconnecting | LiveState::Failed);
                 if matches!(live, LiveState::Live | LiveState::MessageLoss) {
                     self.rediscover_meetings();
                 } else {
@@ -3830,7 +3846,12 @@ impl AppState {
                 cx.emit(AppEvent::OrgMessage(message));
                 cx.notify();
             }
-            BackendEvent::Synced { at, full } => {
+            BackendEvent::SyncSkipped => self.fall_behind(cx),
+            BackendEvent::Synced {
+                at,
+                full,
+                closes_gap,
+            } => {
                 if full
                     && !self.mode.demo
                     && !self.mode.read_only
@@ -3851,7 +3872,7 @@ impl AppState {
                 let first = self.last_sync.is_none();
                 self.last_sync = Some(at);
                 let down = matches!(self.live, LiveState::Reconnecting | LiveState::Failed);
-                let caught_up = !down && std::mem::take(&mut self.behind);
+                let caught_up = closes_gap && !down && std::mem::take(&mut self.behind);
                 if !first {
                     if caught_up {
                         cx.emit(AppEvent::Status);
@@ -4866,9 +4887,10 @@ mod tests {
     fn what_is_new_is_known_after_a_sync_with_a_working_connection(cx: &mut TestAppContext) {
         let store = Arc::new(Store::open_in_memory().unwrap());
         let app = cx.new(|_| AppState::new(store, Mode::default()));
-        let synced = || BackendEvent::Synced {
+        let synced = |closes_gap| BackendEvent::Synced {
             at: Utc::now(),
             full: false,
+            closes_gap,
         };
         let known = |event: BackendEvent, cx: &mut TestAppContext| {
             cx.update(|cx| {
@@ -4879,13 +4901,28 @@ mod tests {
             })
         };
         assert!(!known(BackendEvent::Live(LiveState::Connecting), cx));
-        assert!(known(synced(), cx));
+        assert!(known(synced(false), cx), "nothing was missed yet");
         assert!(known(BackendEvent::Live(LiveState::Live), cx));
+        for gap in [
+            BackendEvent::Live(LiveState::Reconnecting),
+            BackendEvent::Live(LiveState::Failed),
+            BackendEvent::Live(LiveState::MessageLoss),
+            BackendEvent::Live(LiveState::MessageLoss),
+            BackendEvent::Connection(ConnectionState::Failed("no network".into())),
+            BackendEvent::SyncSkipped,
+        ] {
+            assert!(!known(gap, cx));
+            assert!(!known(synced(false), cx), "a read from before the gap");
+            assert!(!known(BackendEvent::Live(LiveState::Connecting), cx));
+            assert!(!known(synced(false), cx), "a read while it connects");
+            assert!(!known(BackendEvent::Live(LiveState::Live), cx));
+            assert!(known(synced(true), cx));
+        }
         assert!(!known(BackendEvent::Live(LiveState::Reconnecting), cx));
-        assert!(!known(synced(), cx), "a read while it is down");
-        assert!(!known(BackendEvent::Live(LiveState::Live), cx));
-        assert!(known(synced(), cx));
-        assert!(!known(BackendEvent::Live(LiveState::Failed), cx));
+        assert!(
+            !known(synced(true), cx),
+            "it broke off right after the read"
+        );
     }
 
     fn chat(id: &str, title: &str, unread: bool) -> ChatRecord {
