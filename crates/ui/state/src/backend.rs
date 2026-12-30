@@ -148,8 +148,9 @@ pub enum BackendEvent {
         /// The read has every message that live updates may have missed before it.
         closes_gap: bool,
     },
-    /// Nothing was read this time, so new messages may be missing.
-    SyncSkipped,
+    /// New messages may be missing until a read closes the gap: after a sleep, or when a personal
+    /// account could not be read.
+    MayHaveMissed,
     /// `None` when the sync is over, also after an error or a stop.
     SyncProgress(Option<SyncProgress>),
     LiveRetry(Arc<Notify>),
@@ -216,7 +217,7 @@ impl BackendEvent {
             BackendEvent::Live(_) => "Live".into(),
             BackendEvent::Typing(_) => "Typing".into(),
             BackendEvent::Synced { .. } => "Synced".into(),
-            BackendEvent::SyncSkipped => "SyncSkipped".into(),
+            BackendEvent::MayHaveMissed => "MayHaveMissed".into(),
             BackendEvent::SyncProgress(_) => "SyncProgress".into(),
             BackendEvent::LiveRetry(_) => "LiveRetry".into(),
             BackendEvent::Orgs(_) => "Orgs".into(),
@@ -1391,6 +1392,9 @@ async fn realtime_loop(
                                 wake_open = false;
                                 continue;
                             };
+                            // The connection can look alive although pushes got lost in the sleep.
+                            gap.missed();
+                            let _ = events.send(BackendEvent::MayHaveMissed);
                             if probe_task.as_ref().is_some_and(|task| !task.is_finished()) {
                                 events.record("wake: work chat probe skipped (already in flight)");
                                 continue;
@@ -1738,6 +1742,11 @@ impl LiveGap {
 
     fn lost(&mut self) {
         self.open = true;
+        self.missed();
+    }
+
+    /// Pushes may have been missed although the connection did not end.
+    fn missed(&self) {
         self.count.fetch_add(1, Ordering::SeqCst);
     }
 
@@ -1757,7 +1766,7 @@ impl LiveGap {
                 }
             }
             StatusKind::MessageLoss => {
-                self.count.fetch_add(1, Ordering::SeqCst);
+                self.missed();
                 Some(Resync::Full)
             }
             StatusKind::Disconnected | StatusKind::Error => {
