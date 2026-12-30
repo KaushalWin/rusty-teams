@@ -303,6 +303,20 @@ pub(crate) fn my_display_name(store: &Store) -> String {
         .unwrap_or_default()
 }
 
+/// Waits until the next pass is due. A wake from sleep ends the wait: what came meanwhile is
+/// missing until then.
+async fn next_pass_due(
+    wakes: &mut tokio::sync::broadcast::Receiver<crate::wake::WakeEvent>,
+    events: &EventSender,
+) {
+    tokio::select! {
+        _ = tokio::time::sleep(SYNC_INTERVAL) => {}
+        Some(_) = crate::wake::next(wakes) => {
+            let _ = events.send(BackendEvent::MayHaveMissed);
+        }
+    }
+}
+
 pub(crate) async fn supervise_personal(
     store: Arc<Store>,
     transport: Arc<dyn Transport>,
@@ -310,6 +324,7 @@ pub(crate) async fn supervise_personal(
     expected_personal_account: Option<String>,
 ) {
     let _ = events.send(BackendEvent::Connection(ConnectionState::Connecting));
+    let mut wakes = crate::wake::subscribe();
     let expected_personal_account = expected_personal_account
         .map(|account| account.trim().to_owned())
         .filter(|account| !account.is_empty());
@@ -435,7 +450,7 @@ pub(crate) async fn supervise_personal(
                         );
                         logged_sync_unverified = true;
                     }
-                    tokio::time::sleep(SYNC_INTERVAL).await;
+                    next_pass_due(&mut wakes, &events).await;
                     continue;
                 }
                 SyncPersonalCheck::LoginRequired => {
@@ -459,7 +474,8 @@ pub(crate) async fn supervise_personal(
                     let _ = events.send(BackendEvent::Synced {
                         at: Utc::now(),
                         full: false,
-                        closes_gap: true,
+                        // A wake during the pass: what it read can be from before the sleep.
+                        closes_gap: wakes.is_empty(),
                     });
                 }
                 Err(error) => {
@@ -469,7 +485,7 @@ pub(crate) async fn supervise_personal(
                     )));
                 }
             }
-            tokio::time::sleep(SYNC_INTERVAL).await;
+            next_pass_due(&mut wakes, &events).await;
         }
     }
 }
@@ -3010,6 +3026,34 @@ mod tests {
         assert_eq!(shown(Duration::ZERO, 8), []);
         assert_eq!(shown(PROGRESS_AFTER, 1), []);
         assert_eq!(shown(PROGRESS_AFTER, 8), [Some((1, 8)), None]);
+    }
+
+    #[tokio::test(start_paused = true)]
+    async fn a_wake_from_sleep_starts_the_next_pass_at_once() {
+        let (events, mut receiver) = EventSender::test_channel();
+        let (sender, mut wakes) = tokio::sync::broadcast::channel(4);
+        let started = tokio::time::Instant::now();
+        next_pass_due(&mut wakes, &events).await;
+        assert_eq!(started.elapsed(), SYNC_INTERVAL);
+        assert!(receiver.try_recv().is_err());
+
+        sender
+            .send(crate::wake::WakeEvent {
+                source: crate::wake::WakeSource::Clock,
+                gap: None,
+            })
+            .unwrap();
+        next_pass_due(&mut wakes, &events).await;
+        assert_eq!(started.elapsed(), SYNC_INTERVAL);
+        assert!(matches!(
+            receiver.try_recv(),
+            Ok(BackendEvent::MayHaveMissed)
+        ));
+
+        // Without a sender it still waits.
+        drop(sender);
+        next_pass_due(&mut wakes, &events).await;
+        assert_eq!(started.elapsed(), SYNC_INTERVAL * 2);
     }
 
     #[tokio::test(start_paused = true)]
