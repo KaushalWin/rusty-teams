@@ -325,6 +325,16 @@ pub(crate) async fn supervise_personal(
 ) {
     let _ = events.send(BackendEvent::Connection(ConnectionState::Connecting));
     let mut wakes = crate::wake::subscribe();
+    // Told at once, also while a pass runs: its end can take long when the network is slow to return.
+    let _wake_notes = crate::wake::AbortOnDrop(tokio::spawn({
+        let events = events.clone();
+        let mut wakes = crate::wake::subscribe();
+        async move {
+            while crate::wake::next(&mut wakes).await.is_some() {
+                let _ = events.send(BackendEvent::MayHaveMissed);
+            }
+        }
+    }));
     let expected_personal_account = expected_personal_account
         .map(|account| account.trim().to_owned())
         .filter(|account| !account.is_empty());
