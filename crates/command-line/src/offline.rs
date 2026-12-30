@@ -100,7 +100,7 @@ pub(crate) async fn ask_store(
     let (ui_tx, _ui_rx) = mpsc::unbounded_channel();
     let hub = AgentHub::new(store.clone(), policy, ui_tx);
     // Nothing will be read here, so nobody has to wait for it.
-    hub.chat_list_was_read();
+    hub.set_chat_list_read(true);
     let source = Arc::new(OfflineSource { store });
     mcp::dispatch(hub, source, noun, verb, &asked.to_string())
         .await

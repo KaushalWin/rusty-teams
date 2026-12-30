@@ -335,6 +335,8 @@ pub struct AppState {
     pub(crate) login_ended: bool,
     pub live: LiveState,
     pub last_sync: Option<DateTime<Utc>>,
+    /// Live updates broke off, and the chat list was not read since they came back.
+    behind: bool,
     pub sync_progress: Option<crate::backend::SyncProgress>,
     pub mode: Mode,
     /// Copilot answered that this account may not write with it. Counts only while
@@ -695,6 +697,12 @@ impl AppState {
     ///
     /// Use for state changes that filtered views (chat, list, shell, …) must see.
     /// Keep plain `cx.notify()` for presence, typing, and call timers/chrome.
+    /// Whether the app knows which chats have newer messages: not before the first sync, nor from a
+    /// break of the live updates until the next sync after it.
+    pub fn knows_what_is_new(&self) -> bool {
+        self.last_sync.is_some() && !self.behind
+    }
+
     pub fn changed(&mut self, cx: &mut Context<Self>) {
         cx.emit(AppEvent::Refresh);
         cx.notify();
@@ -899,6 +907,7 @@ impl AppState {
             login_ended: false,
             live: LiveState::Off,
             last_sync: None,
+            behind: false,
             sync_progress: demo_sync_progress(mode.demo),
             mode,
             copilot_refused: false,
@@ -3759,6 +3768,7 @@ impl AppState {
                     return;
                 }
                 self.live = live;
+                self.behind |= matches!(live, LiveState::Reconnecting | LiveState::Failed);
                 if matches!(live, LiveState::Live | LiveState::MessageLoss) {
                     self.rediscover_meetings();
                 } else {
@@ -3834,7 +3844,12 @@ impl AppState {
                 }
                 let first = self.last_sync.is_none();
                 self.last_sync = Some(at);
+                let down = matches!(self.live, LiveState::Reconnecting | LiveState::Failed);
+                let caught_up = !down && std::mem::take(&mut self.behind);
                 if !first {
+                    if caught_up {
+                        cx.emit(AppEvent::Status);
+                    }
                     return;
                 }
                 self.refresh_saved(cx);
@@ -4836,6 +4851,32 @@ mod tests {
         app.read_with(cx, |state, _| {
             assert!(state.directory.avatar("untracked").is_none());
         });
+    }
+
+    #[gpui_kit::test]
+    fn what_is_new_is_known_after_a_sync_with_a_working_connection(cx: &mut TestAppContext) {
+        let store = Arc::new(Store::open_in_memory().unwrap());
+        let app = cx.new(|_| AppState::new(store, Mode::default()));
+        let synced = || BackendEvent::Synced {
+            at: Utc::now(),
+            full: false,
+        };
+        let known = |event: BackendEvent, cx: &mut TestAppContext| {
+            cx.update(|cx| {
+                app.update(cx, |state, cx| {
+                    state.apply(event, cx);
+                    state.knows_what_is_new()
+                })
+            })
+        };
+        assert!(!known(BackendEvent::Live(LiveState::Connecting), cx));
+        assert!(known(synced(), cx));
+        assert!(known(BackendEvent::Live(LiveState::Live), cx));
+        assert!(!known(BackendEvent::Live(LiveState::Reconnecting), cx));
+        assert!(!known(synced(), cx), "a read while it is down");
+        assert!(!known(BackendEvent::Live(LiveState::Live), cx));
+        assert!(known(synced(), cx));
+        assert!(!known(BackendEvent::Live(LiveState::Failed), cx));
     }
 
     fn chat(id: &str, title: &str, unread: bool) -> ChatRecord {

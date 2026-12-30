@@ -891,7 +891,7 @@ impl Harness {
             calendar_limit,
         );
         let harness = harness.await;
-        harness.hub.chat_list_was_read();
+        harness.hub.set_chat_list_read(true);
         harness
     }
 
@@ -4497,13 +4497,33 @@ async fn a_list_right_after_the_start_waits_for_what_was_written_meanwhile() {
         tokio::time::sleep(Duration::from_millis(300)).await;
         let chat = chat_with_news("19:many_1@thread.v2");
         harness.store.upsert_chats(&[chat]).unwrap();
-        harness.hub.chat_list_was_read();
+        harness.hub.set_chat_list_read(true);
     };
     let ((_, all), (_, one), ()) = tokio::join!(all, one, sync);
     for list in [all, one] {
         assert_eq!(list["items"].as_array().unwrap().len(), 1, "{list}");
         assert!(list["incomplete"].is_null());
     }
+}
+
+#[tokio::test]
+async fn a_list_that_needs_a_new_sign_in_says_that_messages_can_be_missing() {
+    let harness = Harness::start(false).await;
+    harness.hub.set_policy(all_chats());
+    let since = Utc::now() - chrono::Duration::hours(1);
+    let incomplete = async || {
+        let all = command(&harness, "message/list", json!({"since": since}));
+        let one = json!({"since": since, "conversation": ALLOWED_CHAT});
+        let one = command(&harness, "message/list", one);
+        let ((_, all), (_, one)) = tokio::join!(all, one);
+        assert_eq!(all["incomplete"], one["incomplete"]);
+        all["incomplete"] == true
+    };
+    assert!(!incomplete().await);
+    harness.hub.set_sign_in_needed(true);
+    assert!(incomplete().await);
+    harness.hub.set_sign_in_needed(false);
+    assert!(!incomplete().await);
 }
 
 #[tokio::test]
