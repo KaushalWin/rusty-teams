@@ -3846,7 +3846,7 @@ impl AppState {
                 cx.emit(AppEvent::OrgMessage(message));
                 cx.notify();
             }
-            BackendEvent::SyncSkipped => self.fall_behind(cx),
+            BackendEvent::MayHaveMissed => self.fall_behind(cx),
             BackendEvent::Synced {
                 at,
                 full,
@@ -4909,7 +4909,7 @@ mod tests {
             BackendEvent::Live(LiveState::MessageLoss),
             BackendEvent::Live(LiveState::MessageLoss),
             BackendEvent::Connection(ConnectionState::Failed("no network".into())),
-            BackendEvent::SyncSkipped,
+            BackendEvent::MayHaveMissed,
         ] {
             assert!(!known(gap, cx));
             assert!(!known(synced(false), cx), "a read from before the gap");

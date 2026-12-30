@@ -428,7 +428,7 @@ pub(crate) async fn supervise_personal(
                     }
                 }
                 SyncPersonalCheck::Skip => {
-                    let _ = events.send(BackendEvent::SyncSkipped);
+                    let _ = events.send(BackendEvent::MayHaveMissed);
                     if !logged_sync_unverified {
                         events.record(
                             "personal sync: the Teams Free profile could not verify the expected Microsoft account",
