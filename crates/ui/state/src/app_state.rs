@@ -4556,7 +4556,7 @@ mod tests {
         AppEvent, AppState, Mode, Selection, chat_title, forget_pending_receipt, selection_for,
         selection_title,
     };
-    use crate::backend::{BackendEvent, ConnectionState};
+    use crate::backend::{BackendEvent, ConnectionState, LiveState};
     use crate::data::Person;
     use store::Sidebar;
 
