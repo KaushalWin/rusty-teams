@@ -277,7 +277,7 @@ pub fn watch(app: &Entity<AppState>, cx: &mut App) {
         AppEvent::EngineReady | AppEvent::PersonalSessionChanged => session_ready(&app, cx),
         AppEvent::Call => expire_call_changes(&app, cx),
         AppEvent::Status => {
-            note_first_sync(&app, cx);
+            note_sync(&app, cx);
             live_changed(&app, cx);
         }
         AppEvent::MissedUpdates { since, quiet } => read_missed(&app, *since, *quiet, cx),
@@ -402,19 +402,19 @@ fn expire_call_changes(app: &Entity<AppState>, cx: &mut App) {
     api.read(cx).hub.expire_stale_call_changes(active_call_id);
 }
 
-/// From the first sync on the app knows what was written while it was closed.
-fn note_first_sync(app: &Entity<AppState>, cx: &mut App) {
+/// Only after a sync the app knows what was written while it was closed or had no connection.
+fn note_sync(app: &Entity<AppState>, cx: &mut App) {
     let Some(api) = handle(cx) else {
         return;
     };
     let (api, state) = (api.read(cx), app.read(cx));
-    if state.last_sync.is_some() && Arc::ptr_eq(&api.store, &state.store) {
-        api.hub.chat_list_was_read();
+    if Arc::ptr_eq(&api.store, &state.store) {
+        api.hub.set_chat_list_read(state.knows_what_is_new());
     }
 }
 
 fn session_ready(app: &Entity<AppState>, cx: &mut App) {
-    note_first_sync(app, cx);
+    note_sync(app, cx);
     let Some(api) = handle(cx) else {
         return;
     };

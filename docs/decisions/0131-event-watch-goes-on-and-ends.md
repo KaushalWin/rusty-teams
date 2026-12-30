@@ -14,7 +14,7 @@ An agent that runs commands is woken when a command ends. `event watch` never en
 
 - Each event of `event watch` has a `cursor`, and `--since CURSOR` goes on after it. These are the cursors of the MCP Events poll: they name the run of the app and do not show how many events were left out.
 - When events after the cursor are gone, because the app was restarted or more than 1000 came, the first event is `events_missing`. Then come all events the app still has. The events themselves are not stored, because the messages since a time can be listed.
-- So a list has to be whole. `message list --since` and `recent_messages` wait until the app read the chat list once after its start, and the command loads the newer messages of all conversations, not only of the first 10. What could not be loaded in time makes the list `incomplete`.
+- So a list has to be whole. `message list --since` and `recent_messages` wait until the app read the chat list once after its start, and the command loads the newer messages of all conversations, not only of the first 10. What could not be loaded in time makes the list `incomplete`, and so does a lost connection until the chat list was read again, or a sign-in that Teams asks for.
 - `--once` ends the watch after the first event, `--quiet SECONDS` waits until nothing more came for that long. Only events the watch asked for count, and it ends after a minute at the latest, so a busy chat does not hold it back.
 - A watch whose connection breaks asks again a few times. An app that was closed is then exit code 3, as for every other command.
 - `wait_for_event` also returns `run`, which changes with a restart, and `events_missing` when its number is unknown or too old.
