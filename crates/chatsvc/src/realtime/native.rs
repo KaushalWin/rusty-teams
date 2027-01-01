@@ -518,6 +518,10 @@ impl NativeTrouter {
     fn tell_host(&self, ready: bool) {
         if let Some(state) = &self.socket_state {
             state.set_ready(ready);
+            log::info!(
+                "diag: outside socket {} ready {ready}",
+                self.config.instance.global
+            );
         }
     }
 

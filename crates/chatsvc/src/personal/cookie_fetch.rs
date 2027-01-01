@@ -48,6 +48,17 @@ pub(super) async fn run_in_page(
     extra: Duration,
     has_write: bool,
 ) -> Result<ApiResponse> {
+    let place = args["url"]
+        .as_str()
+        .and_then(|url| url::Url::parse(url).ok())
+        .map(|url| {
+            let start: Vec<_> = url.path().split('/').skip(1).take(2).collect();
+            format!("{} {}", url.host_str().unwrap_or_default(), start.join("/"))
+        });
+    log::info!(
+        "diag: through the page: {} write {has_write}",
+        place.unwrap_or_default()
+    );
     let mut args = args.clone();
     let home = direct::home(session);
     if let Some(home) = &home {
@@ -70,6 +81,7 @@ pub(super) async fn run_in_page(
 
 /// Asks the page for access tokens. `refresh` replaces the ones it has.
 pub(super) async fn grant_from_page(session: &Session, refresh: bool) -> Result<ApiResponse> {
+    log::info!("diag: tokens asked of the page, refresh {refresh}");
     let args = json!({"grant": {"refresh": refresh}});
     let answer = session
         .run_page_script(App::Personal, &PERSONAL_GRANT, &args, false)
