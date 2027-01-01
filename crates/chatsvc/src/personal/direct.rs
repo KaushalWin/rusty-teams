@@ -28,6 +28,9 @@ const FORCED_GRANT_EVERY: Duration = Duration::from_secs(2 * 60);
 const RENEW_AHEAD_EVERY: Duration = Duration::from_secs(60);
 /// While the browser is awake somebody can sign in with another account there.
 const SIGN_IN_CHECK_EVERY: Duration = Duration::from_secs(5 * 60);
+/// A network that is gone for less, such as after the machine slept, does not wake the browser:
+/// it could not reach the service either.
+const UNREACHABLE_PATIENCE: Duration = Duration::from_secs(5 * 60);
 const MAX_PRESENCE_MOVES: usize = 3;
 /// The hosts that get the Skype token from here, besides the registrar and the socket of
 /// `realtime`. The access tokens only go to the first one.
@@ -91,6 +94,8 @@ struct State {
     forced_grant_at: Option<Instant>,
     renewed_ahead_at: Option<Instant>,
     signed_in_at: Option<Instant>,
+    /// Since when nothing gets through while the browser sleeps.
+    unreachable_since: Option<Instant>,
 }
 
 /// The tokens of one session. Never written to disk or a log, hence no `Debug`.
@@ -110,6 +115,8 @@ enum Exchanged {
 trait Wire: Clone + Send + Sync + 'static {
     fn exchange(&self, request: &Request) -> impl Future<Output = Result<DirectAnswer>> + Send;
     fn grant(&self, refresh: bool) -> impl Future<Output = Result<ApiResponse>> + Send;
+    /// The browser sleeps, and a request through the page would wake it.
+    fn page_rests(&self) -> bool;
 }
 
 impl Wire for Session {
@@ -119,6 +126,10 @@ impl Wire for Session {
 
     async fn grant(&self, refresh: bool) -> Result<ApiResponse> {
         grant_from_page(self, refresh).await
+    }
+
+    fn page_rests(&self) -> bool {
+        self.transport().resting()
     }
 }
 
@@ -309,6 +320,26 @@ impl Credentials {
         Some(grant)
     }
 
+    fn waits_for_network(&self, wire: &impl Wire) -> bool {
+        if !wire.page_rests() {
+            return false;
+        }
+        let mut state = self.state();
+        let since = *state.unreachable_since.get_or_insert_with(Instant::now);
+        since.elapsed() < UNREACHABLE_PATIENCE
+    }
+
+    fn known_sign_in(&self, page_rests: bool) -> Option<PersonalSignIn> {
+        let state = self.state();
+        let held = state.held.as_ref()?;
+        let recent = state
+            .signed_in_at
+            .is_some_and(|at| at.elapsed() < SIGN_IN_CHECK_EVERY);
+        // Nobody changes the account in a browser that sleeps.
+        ((recent || page_rests) && held.lasts(false, USABLE_BEFORE) && held.grant.sign_in.ready)
+            .then(|| held.grant.sign_in.clone())
+    }
+
     fn move_presence(&self, home: &str, place: &str) {
         if let Some(held) = self.state().held.as_mut()
             && held.grant.home == home
@@ -331,8 +362,12 @@ impl Credentials {
         loop {
             let answer = match wire.exchange(&prepared(request, &held)).await? {
                 DirectAnswer::Answered(answer) => answer,
+                DirectAnswer::PageMaySend if self.waits_for_network(wire) => {
+                    return Ok(Some(unreachable_answer()));
+                }
                 DirectAnswer::PageMaySend => return Ok(None),
             };
+            self.state().unreachable_since = None;
             if answer.status == 401 && !renewed {
                 renewed = true;
                 // A refused request did nothing, so the page may send it as well.
@@ -425,18 +460,10 @@ pub async fn skype_token(session: &Session, refused: Option<&str>) -> Option<Str
 /// The signed-in account, from memory while nobody can have changed it in the browser.
 pub async fn sign_in(session: &Session) -> session::Result<PersonalSignIn> {
     let credentials = session.extension::<Arc<Credentials>>();
+    if !session.is_revoked()
+        && let Some(sign_in) = credentials.known_sign_in(session.transport().resting())
     {
-        let state = credentials.state();
-        if !session.is_revoked()
-            && let Some(held) = &state.held
-            && held.lasts(false, USABLE_BEFORE)
-            && held.grant.sign_in.ready
-            && state
-                .signed_in_at
-                .is_some_and(|at| at.elapsed() < SIGN_IN_CHECK_EVERY)
-        {
-            return Ok(held.grant.sign_in.clone());
-        }
+        return Ok(sign_in);
     }
     let sign_in = session.personal_sign_in().await?;
     let mut state = credentials.state();
@@ -507,6 +534,15 @@ fn parse_grant(body: &Value) -> Option<Grant> {
         auth: token("auth")?,
         middle: token("middle"),
     })
+}
+
+/// As the page answers without a network. Nothing was sent, or it was a read.
+fn unreachable_answer() -> ApiResponse {
+    ApiResponse {
+        status: 0,
+        body: Value::String("the service cannot be reached".into()),
+        retry_after: None,
+    }
 }
 
 /// Only the services the page authenticates with these tokens. The hosts for calls stay with it.
@@ -627,6 +663,7 @@ mod tests {
         skype_seconds: u64,
         auth_seconds: u64,
         middle: bool,
+        asleep: bool,
         grants: Vec<bool>,
         exchanges: usize,
         sent: Vec<Request>,
@@ -689,6 +726,10 @@ mod tests {
                 .unwrap_or_else(|| answer(200, json!({}))))
         }
 
+        fn page_rests(&self) -> bool {
+            self.script().asleep
+        }
+
         async fn grant(&self, refresh: bool) -> Result<ApiResponse> {
             tokio::task::yield_now().await;
             let mut script = self.script();
@@ -720,6 +761,49 @@ mod tests {
                 retry_after: None,
             })
         }
+    }
+
+    #[tokio::test]
+    async fn the_account_is_known_without_the_page_while_the_browser_sleeps() {
+        let credentials = Arc::new(Credentials::default());
+        assert!(credentials.known_sign_in(true).is_none());
+        let service = Service::signed_in();
+        credentials.send(&service, &list()).await.unwrap();
+        let known = credentials.known_sign_in(false).unwrap();
+        assert_eq!(known.account.as_deref(), Some("a@example.com"));
+        credentials.state().signed_in_at = None;
+        assert!(
+            credentials.known_sign_in(false).is_none(),
+            "awake, the page is asked now and then"
+        );
+        assert!(credentials.known_sign_in(true).is_some());
+    }
+
+    #[tokio::test]
+    async fn a_short_loss_of_the_network_does_not_wake_the_browser() {
+        let credentials = Arc::new(Credentials::default());
+        let service = Service::signed_in();
+        credentials.send(&service, &list()).await.unwrap();
+        service.script().asleep = true;
+        let service = service.then([DirectAnswer::PageMaySend, DirectAnswer::PageMaySend]);
+        for request in [list(), write()] {
+            let answer = credentials.send(&service, &request).await;
+            assert_eq!(statuses(answer), Some(0), "the caller tries again later");
+        }
+        assert_eq!(
+            statuses(credentials.send(&service, &list()).await),
+            Some(200)
+        );
+        // A loss that lasts is left to the browser, which may know a way through a proxy.
+        let service = service.then([DirectAnswer::PageMaySend]);
+        credentials.state().unreachable_since = Instant::now().checked_sub(UNREACHABLE_PATIENCE);
+        if credentials.state().unreachable_since.is_some() {
+            assert_eq!(statuses(credentials.send(&service, &list()).await), None);
+        }
+        // Awake, the page sends at once.
+        service.script().asleep = false;
+        let service = service.then([DirectAnswer::PageMaySend]);
+        assert_eq!(statuses(credentials.send(&service, &list()).await), None);
     }
 
     fn header<'a>(request: &'a Request, wanted: &str) -> Option<&'a str> {
@@ -1101,7 +1185,12 @@ mod tests {
     async fn after_a_sleep_of_nine_hours_one_renewal_serves_every_request() {
         let (service, credentials) = (Service::signed_in(), Arc::new(Credentials::default()));
         credentials.send(&service, &list()).await.unwrap();
+        service.script().asleep = true;
         sleep_for(&credentials, 9);
+        assert!(
+            credentials.known_sign_in(true).is_none(),
+            "the page says who is signed in after tokens ended"
+        );
         let person = Request::get("https://teams.live.com/api/mt/beta/users/a/");
         let (list, write) = (list(), write());
         let (first, second, third) = tokio::join!(

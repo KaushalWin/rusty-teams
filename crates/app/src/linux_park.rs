@@ -247,6 +247,22 @@ impl PageHost for PersonalTab {
     fn open(&self) -> BoxFuture<'_, session::Result<Option<session::OpenedTab>>> {
         self.transport.open(session::App::Personal, false)
     }
+
+    fn asleep(&self) -> bool {
+        self.browser.is_asleep()
+    }
+
+    fn sleep<'a>(
+        &'a self,
+        still_idle: &'a (dyn Fn() -> bool + Send + Sync),
+    ) -> BoxFuture<'a, bool> {
+        Box::pin(async move {
+            if let Err(error) = self.browser.fall_asleep_if_idle(still_idle).await {
+                log::warn!("managed browser did not sleep: {error}");
+            }
+            self.browser.is_asleep()
+        })
+    }
 }
 
 fn app_tab(tabs: &[browser::Tab], app: browser::App) -> Option<&browser::Tab> {

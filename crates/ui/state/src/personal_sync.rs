@@ -2083,8 +2083,7 @@ fn remember_sync_token(store: &Store, updates: &Value) {
 /// into the same local slot leaves the previous owner in place, so its queued sends are not
 /// replayed under the new session.
 async fn remember_personal_cache_account(store: &Store, session: &Session, expected: Option<&str>) {
-    let live = session
-        .personal_sign_in()
+    let live = chatsvc::personal::direct::sign_in(session)
         .await
         .ok()
         .and_then(|sign_in| session::ready_personal_account(&sign_in));

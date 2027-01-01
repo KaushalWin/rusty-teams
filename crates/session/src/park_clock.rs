@@ -12,6 +12,13 @@ const PARK_DELAY: Duration = Duration::from_secs(60);
 /// Same idle window as Windows WebView2 (`webview::sleep::SLEEP_AFTER`).
 const SLEEP_AFTER: Duration = Duration::from_secs(180);
 pub const MAX_PARK_FAILURES: usize = 3;
+const PERSONAL_SLEEP_VARIABLE: &str = "RUSTY_TEAMS_PERSONAL_SLEEP";
+
+/// Whether the browser of a personal account may sleep (ADR 0154). Off unless asked for: then calls
+/// have to ring without the page, and no real call has shown that yet.
+pub fn personal_browser_may_sleep() -> bool {
+    std::env::var_os(PERSONAL_SLEEP_VARIABLE).is_some_and(|value| value == "1")
+}
 
 /// When the session last opened or woke the tab, and who needs it to stay loaded.
 pub struct ParkClock {
@@ -24,6 +31,8 @@ pub struct ParkClock {
     page: Arc<tokio::sync::RwLock<()>>,
     /// Last open or wake. Park attempts do not reset this, so sleep can follow 180 s after the last call.
     last_open: Mutex<Instant>,
+    /// When a script last got the page. A request that Rust sends itself does not count.
+    last_script: Mutex<Instant>,
     /// The sockets that run outside the page, oldest first, and whether events arrive on them.
     sockets: Mutex<Vec<(u64, String, bool)>>,
     next_socket: AtomicU64,
@@ -62,6 +71,7 @@ impl ParkClock {
             last_use: Mutex::new(Instant::now()),
             page: Arc::default(),
             last_open: Mutex::new(Instant::now()),
+            last_script: Mutex::new(Instant::now()),
             sockets: Mutex::default(),
             next_socket: AtomicU64::new(0),
         })
@@ -69,7 +79,11 @@ impl ParkClock {
 
     /// For a script in the page: waits while the page is being navigated.
     pub async fn lease(&self) -> PageLease {
-        self.page.clone().read_owned().await
+        let lease = self.page.clone().read_owned().await;
+        if let Ok(mut last_script) = self.last_script.lock() {
+            *last_script = Instant::now();
+        }
+        lease
     }
 
     /// For a navigation: `None` while a script runs in the page.
@@ -94,6 +108,19 @@ impl ParkClock {
         let sockets = self.sockets.lock().ok()?;
         let socket = sockets.iter().rev().find(|socket| socket.1 == name)?;
         Some(socket.2)
+    }
+
+    /// Nothing has needed the page for the sleep window: no script ran in it, no call holds it and
+    /// each of these sockets delivers without it.
+    pub fn page_idle(&self, now: Instant, sockets: &[&str]) -> bool {
+        !self.held()
+            && self
+                .last_script
+                .lock()
+                .is_ok_and(|last_script| now.duration_since(*last_script) >= SLEEP_AFTER)
+            && sockets
+                .iter()
+                .all(|name| self.socket_ready(name) == Some(true))
     }
 
     pub fn held(&self) -> bool {
@@ -265,6 +292,42 @@ mod tests {
     fn a_browser_sleeps_only_after_the_sleep_window() {
         assert!(!clock_used(SLEEP_AFTER - Duration::from_secs(1)).sleep_due(Instant::now()));
         assert!(clock_used(SLEEP_AFTER).sleep_due(Instant::now()));
+    }
+
+    #[tokio::test]
+    async fn a_page_is_idle_only_without_scripts_calls_and_sockets_of_its_own() {
+        let later = Instant::now() + SLEEP_AFTER + Duration::from_secs(1);
+        let names = ["messages", "calls"];
+        let clock = ParkClock::new();
+        assert!(
+            !clock.page_idle(later, &names),
+            "no socket outside the page"
+        );
+        let messages = clock.follow_socket("messages");
+        let calls = clock.follow_socket("calls");
+        assert!(!clock.page_idle(later, &names), "not connected yet");
+        messages.set_ready(true);
+        assert!(!clock.page_idle(later, &names), "a call would not ring");
+        calls.set_ready(true);
+        assert!(clock.page_idle(later, &names));
+        assert!(!clock.page_idle(Instant::now(), &names), "too early");
+        clock.hold(true);
+        assert!(!clock.page_idle(later, &names));
+        clock.hold(false);
+        calls.set_ready(false);
+        assert!(!clock.page_idle(later, &names), "a lost socket");
+        calls.set_ready(true);
+        drop(messages);
+        assert!(!clock.page_idle(later, &names), "a client that ended");
+    }
+
+    #[tokio::test]
+    async fn a_script_in_the_page_starts_the_idle_window_again() {
+        let clock = ParkClock::new();
+        *clock.last_script.lock().unwrap() = Instant::now() - SLEEP_AFTER;
+        assert!(clock.page_idle(Instant::now(), &[]));
+        drop(clock.lease().await);
+        assert!(!clock.page_idle(Instant::now(), &[]));
     }
 
     #[test]

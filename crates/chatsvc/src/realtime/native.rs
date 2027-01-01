@@ -141,13 +141,15 @@ pub(super) fn registration_body(ringable: bool, endpoint_id: &str, surl: &str) -
     })
 }
 
-/// Teams Free registers the message socket with the names of its calling client, as its page does.
-fn personal_registration_body(endpoint_id: &str, surl: &str) -> Value {
+/// Teams Free registers every client with the names of its calling one, as its page does.
+fn personal_registration_body(ringable: bool, endpoint_id: &str, surl: &str) -> Value {
     let mut body = registration_body(true, endpoint_id, surl);
     let description = &mut body["clientDescription"];
     description["platform"] = json!("edgeChromium");
     description["templateKey"] = json!("TFLSkypeSpacesWeb_2.0");
-    if let Some(description) = description.as_object_mut() {
+    if ringable {
+        description["productContext"] = json!("TFL");
+    } else if let Some(description) = description.as_object_mut() {
         description.remove("productContext");
     }
     body
@@ -1138,7 +1140,7 @@ impl NativeTrouter {
         let mut request = Request::with_body(
             Method::Post,
             self.registrar.clone(),
-            personal_registration_body(&self.endpoint_id, &self.surl),
+            personal_registration_body(self.config.ringable, &self.endpoint_id, &self.surl),
         );
         request.headers = personal_registrar_headers(&token);
         match timeout(REGISTER_TIMEOUT, self.session.send_direct(&request)).await {
@@ -1300,9 +1302,12 @@ mod tests {
 
     /// What the page worker of Teams Free sends: the address of its socket, its frames and its
     /// registration.
-    fn page_worker() -> Value {
-        let worker =
-            super::super::runner::PageScript::new(&RealtimeConfig::personal()).worker_source;
+    fn page_worker(ringable: bool) -> Value {
+        let config = RealtimeConfig {
+            ringable,
+            ..RealtimeConfig::personal()
+        };
+        let worker = super::super::runner::PageScript::new(&config).worker_source;
         let script = format!(
             r#"global.window = globalThis;
             window.top = window;
@@ -1360,36 +1365,38 @@ mod tests {
 
     #[test]
     fn the_personal_socket_speaks_as_the_page_worker() {
-        let page = page_worker();
-        let address = page["url"].as_str().unwrap();
-        assert_eq!(
-            comparable(address),
-            comparable(&socket_url("go.example", "endpoint", "", 0, true))
-        );
-        let frame = |text: &str| -> Value {
-            serde_json::from_str(text.strip_prefix("5:::").unwrap()).unwrap()
-        };
-        assert_eq!(
-            frame(page["frames"][0].as_str().unwrap()),
-            frame(&authenticate_frame("skype", true))
-        );
-        let registration = &page["requests"][0];
-        assert_eq!(registration["url"], PERSONAL_REGISTRAR);
-        assert_eq!(
-            registration["body"],
-            personal_registration_body("endpoint", "https://trouter.example/v4/f/a")
-        );
-        // The session adds the content type to a JSON body.
-        let mut headers: Map<String, Value> = personal_registrar_headers("skype")
-            .into_iter()
-            .map(|(name, value)| (name, Value::String(value)))
-            .collect();
-        headers.insert("Content-Type".into(), json!("application/json"));
-        assert_eq!(registration["headers"], Value::Object(headers));
-        let end = &page["requests"][1];
-        assert_eq!(end["method"], "DELETE");
-        assert_eq!(end["url"], format!("{PERSONAL_REGISTRAR}/endpoint"));
-        assert_eq!(end["headers"], json!({"X-Skypetoken": "skype"}));
+        for ringable in [false, true] {
+            let page = page_worker(ringable);
+            let address = page["url"].as_str().unwrap();
+            assert_eq!(
+                comparable(address),
+                comparable(&socket_url("go.example", "endpoint", "", 0, true))
+            );
+            let frame = |text: &str| -> Value {
+                serde_json::from_str(text.strip_prefix("5:::").unwrap()).unwrap()
+            };
+            assert_eq!(
+                frame(page["frames"][0].as_str().unwrap()),
+                frame(&authenticate_frame("skype", true))
+            );
+            let registration = &page["requests"][0];
+            assert_eq!(registration["url"], PERSONAL_REGISTRAR);
+            assert_eq!(
+                registration["body"],
+                personal_registration_body(ringable, "endpoint", "https://trouter.example/v4/f/a")
+            );
+            // The session adds the content type to a JSON body.
+            let mut headers: Map<String, Value> = personal_registrar_headers("skype")
+                .into_iter()
+                .map(|(name, value)| (name, Value::String(value)))
+                .collect();
+            headers.insert("Content-Type".into(), json!("application/json"));
+            assert_eq!(registration["headers"], Value::Object(headers));
+            let end = &page["requests"][1];
+            assert_eq!(end["method"], "DELETE");
+            assert_eq!(end["url"], format!("{PERSONAL_REGISTRAR}/endpoint"));
+            assert_eq!(end["headers"], json!({"X-Skypetoken": "skype"}));
+        }
     }
 
     #[test]

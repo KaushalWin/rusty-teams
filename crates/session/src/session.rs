@@ -798,7 +798,11 @@ impl Session {
         let Some(direct) = &self.direct else {
             return Ok(DirectAnswer::PageMaySend);
         };
-        if !request.url.starts_with("https://") || direct.is_down(&request.url) {
+        if !request.url.starts_with("https://") {
+            return Ok(DirectAnswer::PageMaySend);
+        }
+        // While the browser sleeps there is no page to use meanwhile.
+        if direct.is_down(&request.url) && !self.transport.resting() {
             return Ok(DirectAnswer::PageMaySend);
         }
         Ok(direct.send_as_is(request).await)

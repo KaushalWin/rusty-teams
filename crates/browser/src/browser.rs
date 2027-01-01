@@ -1210,7 +1210,7 @@ impl Browser {
     }
 
     /// Like [`Browser::fall_asleep`], but only if `still_idle` still holds after the operation lock.
-    /// Rechecks the sign-in window, login state and, for Chromium, that the Teams tab is parked.
+    /// Rechecks the sign-in window, login state and, for Chromium, that the tab of the account is parked.
     pub async fn fall_asleep_if_idle(
         &self,
         still_idle: impl FnOnce() -> bool + Send,
@@ -1256,7 +1256,7 @@ impl Browser {
             && !status
                 .tabs
                 .iter()
-                .any(|tab| tab.app == Some(App::Teams) && tab.parked)
+                .any(|tab| tab.parked && tab.app.is_some_and(|app| self.inner.apps.contains(&app)))
         {
             return false;
         }

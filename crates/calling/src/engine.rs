@@ -86,8 +86,8 @@ pub fn personal_calling_realtime_config(ringable: bool, instance: InstanceNames)
         ringable,
         host: Some(chatsvc::realtime::PERSONAL_TROUTER_HOST.to_owned()),
         default_host: chatsvc::realtime::PERSONAL_TROUTER_HOST.to_owned(),
-        // Calls of a personal account stay in the page (ADR 0151).
-        native: false,
+        // The page rings until a real call has shown that a socket outside it does too (ADR 0154).
+        native: session::personal_browser_may_sleep() && RealtimeConfig::personal().native,
         ..RealtimeConfig::personal()
     }
 }

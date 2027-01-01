@@ -581,6 +581,11 @@ fn drain(shared: &Rc<Shared>) {
                 }
                 hold(shared, app, held);
             }
+            UiRequest::Sleep { done } => {
+                let activity = current_activity(shared, true);
+                close_views_for_sleep(shared, activity);
+                let _ = done.send(shared.sleep.borrow().asleep());
+            }
             UiRequest::Retry => {
                 if !shared.state.borrow().ready
                     && !shared.waking.get()
@@ -944,6 +949,7 @@ fn restart(shared: &Rc<Shared>) {
     // The old failure goes, so `check` waits for this restart's outcome.
     shared.state.send_modify(|state| {
         state.ready = false;
+        state.asleep = false;
         state.failure = None;
         state.urls.clear();
         state.sign_in_pending.clear();
@@ -978,7 +984,8 @@ fn restart(shared: &Rc<Shared>) {
     shared.restarting.set(false);
 }
 
-fn current_activity(shared: &Shared) -> Activity {
+/// `page_idle`: the one who moves the personal page says that nothing needs it.
+fn current_activity(shared: &Shared, page_idle: bool) -> Activity {
     let apps = shared.config.apps;
     let urls: Vec<String> = apps.iter().map(|&app| current_url(shared, app)).collect();
     Activity {
@@ -999,8 +1006,8 @@ fn current_activity(shared: &Shared) -> Activity {
                         .map_or_else(|| is_login_url(url), |gate| gate.is_sign_in_page(url))
                 })
         },
-        // The sockets of a personal account live in its page.
-        held: shared.config.park_clock.is_some()
+        // A personal account can need its page for more than the calls seen here (`park_personal`).
+        held: (shared.config.park_clock.is_some() && !page_idle)
             || apps.iter().any(|&app| shared.park_gate.borrow().held(app)),
         in_flight: apps
             .iter()
@@ -1035,6 +1042,7 @@ fn close_views_for_sleep(shared: &Rc<Shared>, activity: Activity) {
     }
     shared.state.send_modify(|state| {
         state.sign_in_pending.clear();
+        state.asleep = true;
     });
     let views: Vec<View> = shared
         .views
@@ -1097,13 +1105,13 @@ fn maybe_background_sleep(shared: &Rc<Shared>) {
     {
         return;
     }
-    let activity = current_activity(shared);
+    let activity = current_activity(shared, false);
     close_views_for_sleep(shared, activity);
 }
 
 /// All apps parked and unused for a while: the web views close so the browser processes exit.
 fn maybe_sleep(shared: &Rc<Shared>) {
-    let activity = current_activity(shared);
+    let activity = current_activity(shared, false);
     if !shared.sleep.borrow().quiet(Instant::now()) {
         let checks = shared.busy_checks.get() + 1;
         shared.busy_checks.set(checks % BUSY_REPORT_EVERY);
@@ -1145,6 +1153,7 @@ fn create_woken_views(shared: &Rc<Shared>, full: Option<App>) {
     });
     // Creating the views pumps messages; a Retry drained meanwhile must not restart them half built.
     shared.waking.set(true);
+    shared.state.send_modify(|state| state.asleep = false);
     let outcome = create_views(shared, |app| {
         if Some(app) == full {
             app.start_url(false)

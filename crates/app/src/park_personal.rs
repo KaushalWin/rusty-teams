@@ -11,6 +11,9 @@
 //!   page returns, and after `MAX_PARK_FAILURES` the tab stays on it until the next start.
 //! - No navigation without a network: it would trade a working page for an error page.
 //!
+//! - The browser sleeps once nothing needs the light page (ADR 0154): Rust sends the requests and
+//!   has both sockets. Any script wakes it, such as the one that renews the tokens.
+//!
 //! The light page only saves memory: whatever goes wrong here ends on the full page, which is how
 //! a personal account ran before.
 
@@ -45,6 +48,8 @@ const DOCUMENT_EXPRESSION: &str =
 /// How long the sockets may take to come back on the light page.
 const CONNECT_WAIT: Duration = Duration::from_secs(40);
 const CHECK_STEP: Duration = Duration::from_secs(1);
+const MESSAGE_SOCKET: &str = "__chatsvcPersonalTrouter";
+const CALL_SOCKET: &str = "__callingTrouter";
 /// Keeps the full page, for comparing and for support.
 const FULL_PAGE_VARIABLE: &str = "RUSTY_TEAMS_FULL_PAGE";
 
@@ -127,9 +132,6 @@ impl Tokens {
     }
 }
 
-/// The global name of the client for messages, in the page or outside it.
-const MESSAGE_SOCKET: &str = "__chatsvcPersonalTrouter";
-
 #[derive(Debug, Clone, Default, PartialEq, Eq, Deserialize)]
 #[serde(default)]
 struct Sockets {
@@ -138,17 +140,17 @@ struct Sockets {
 }
 
 impl Sockets {
-    /// `with_calls` tells whether the page had a socket for calls before it was changed.
-    fn connected(&self, with_calls: bool) -> bool {
-        self.messages == Some(true) && self.calls.unwrap_or(!with_calls)
-    }
-
-    /// A message socket outside the page counts in place of the one in it.
+    /// A socket outside the page counts in place of the one in it.
     fn or_outside(self, clock: &ParkClock) -> Self {
         Sockets {
             messages: clock.socket_ready(MESSAGE_SOCKET).or(self.messages),
-            ..self
+            calls: clock.socket_ready(CALL_SOCKET).or(self.calls),
         }
+    }
+
+    /// `with_calls` tells whether the page had a socket for calls before it was changed.
+    fn connected(&self, with_calls: bool) -> bool {
+        self.messages == Some(true) && self.calls.unwrap_or(!with_calls)
     }
 }
 
@@ -159,6 +161,10 @@ enum Step {
     Lighten,
     /// Back to the full page, which renews the tokens.
     Renew,
+}
+
+fn lasts(tokens: &Tokens, with_people: bool) -> bool {
+    tokens.refresh && tokens.shortest(with_people) >= LIGHT_NEEDS_SECS
 }
 
 /// `with_people` tells whether the full page had the `people` token.
@@ -172,8 +178,7 @@ fn step(parked: bool, tokens: &Tokens, with_people: bool, quiet: bool, in_call: 
             false => Step::Stay,
         };
     }
-    let lasts = tokens.refresh && tokens.shortest(with_people) >= LIGHT_NEEDS_SECS;
-    match quiet && lasts {
+    match quiet && lasts(tokens, with_people) {
         true => Step::Lighten,
         false => Step::Stay,
     }
@@ -336,6 +341,19 @@ pub trait PageHost: Send + Sync {
     /// Unlike `Transport::open` this is no use of the page that keeps it loaded.
     fn open(&self) -> BoxFuture<'_, session::Result<Option<OpenedTab>>>;
 
+    fn asleep(&self) -> bool {
+        false
+    }
+
+    /// Stops the browser until something needs its page, if `still_idle` and the host itself see
+    /// no use of it. Answers whether it sleeps.
+    fn sleep<'a>(
+        &'a self,
+        _still_idle: &'a (dyn Fn() -> bool + Send + Sync),
+    ) -> BoxFuture<'a, bool> {
+        Box::pin(async { false })
+    }
+
     /// Where to go for the light page.
     fn way_to_light_page(&self) -> String {
         App::Personal.park_url(false).to_owned()
@@ -371,6 +389,18 @@ impl PageHost for webview::WebViewTransport {
         Box::pin(self.open_unnoticed(App::Personal, false))
     }
 
+    fn asleep(&self) -> bool {
+        webview::WebViewTransport::asleep(self)
+    }
+
+    #[cfg(windows)]
+    fn sleep<'a>(
+        &'a self,
+        still_idle: &'a (dyn Fn() -> bool + Send + Sync),
+    ) -> BoxFuture<'a, bool> {
+        Box::pin(async move { still_idle() && webview::WebViewTransport::sleep(self).await })
+    }
+
     /// Only where this was measured.
     fn way_to_light_page(&self) -> String {
         match cfg!(windows) {
@@ -386,7 +416,12 @@ pub fn spawn(
     log: app_base::diagnostics::SessionDiagnostics,
 ) {
     let keep_full = std::env::var_os(FULL_PAGE_VARIABLE).is_some_and(|value| value == "1");
-    let page = Page { host, clock, log };
+    let page = Page {
+        host,
+        clock,
+        log,
+        may_sleep: session::personal_browser_may_sleep(),
+    };
     app_base::runtime::handle().spawn(async move {
         let mut watch = Watch::default();
         loop {
@@ -404,6 +439,7 @@ struct Page {
     host: Arc<dyn PageHost>,
     clock: Arc<ParkClock>,
     log: app_base::diagnostics::SessionDiagnostics,
+    may_sleep: bool,
 }
 
 impl Page {
@@ -413,7 +449,7 @@ impl Page {
 
     /// For a tab that an earlier run of the app left light. True once the full page can be read.
     async fn leave_light(&self, watch: &mut Watch) -> bool {
-        if self.host.in_use() {
+        if self.host.in_use() || self.host.asleep() {
             return false;
         }
         let Some(tab) = self.tab().await else {
@@ -440,6 +476,11 @@ impl Page {
 
     async fn poll(&self, watch: &mut Watch) {
         if self.host.in_use() {
+            return;
+        }
+        if self.host.asleep() {
+            // Reading the page would wake it. Once awake it is a new one.
+            watch.checked = false;
             return;
         }
         let Some(tab) = self.tab().await else {
@@ -470,6 +511,7 @@ impl Page {
             Step::Stay if parked && !watch.checked && !in_call => {
                 watch.checked = self.check(&tab, watch.with_calls).await;
             }
+            Step::Stay if parked && lasts(&tokens, with_people) => self.rest(Instant::now()).await,
             Step::Stay => {}
             // Without a network the working page would be lost for an error page.
             Step::Renew => {
@@ -500,6 +542,47 @@ impl Page {
                 }
             }
         }
+    }
+
+    fn idle(&self, now: Instant) -> bool {
+        self.clock.page_idle(now, &[MESSAGE_SOCKET, CALL_SOCKET])
+    }
+
+    /// Lets the browser sleep when nothing needs the light page. An incoming call must still ring,
+    /// so this takes a working socket for calls outside the page as well.
+    async fn rest(&self, now: Instant) {
+        if !self.may_sleep || !self.idle(now) {
+            return;
+        }
+        // A script that comes now waits, and then wakes the browser.
+        let Some(_page) = self.clock.try_claim_page() else {
+            return;
+        };
+        if !self.keep_cache_key().await || self.host.in_use() {
+            return;
+        }
+        let still_idle = || self.idle(now);
+        if self.host.sleep(&still_idle).await {
+            self.record("the browser sleeps");
+        }
+    }
+
+    /// The key of the token cache sits in a session cookie, which would end with the browser.
+    async fn keep_cache_key(&self) -> bool {
+        let Some(control) = self.control().await else {
+            return false;
+        };
+        let keep = async {
+            let cookies = control.call("Storage.getCookies", json!({})).await?;
+            let now = std::time::SystemTime::now()
+                .duration_since(std::time::UNIX_EPOCH)
+                .map_or(0, |elapsed| elapsed.as_secs());
+            match session::msal_key::persisted_key_cookies(&cookies, now) {
+                Some(kept) => control.call("Storage.setCookies", kept).await.map(|_| true),
+                None => Ok(false),
+            }
+        };
+        matches!(tokio::time::timeout(CONTROL_WAIT, keep).await, Ok(Ok(true)))
     }
 
     async fn tab(&self) -> Option<PersonalPage> {
@@ -982,6 +1065,7 @@ mod tests {
             host: Arc::new(host),
             clock,
             log: app_base::diagnostics::SessionDiagnostics::default(),
+            may_sleep: false,
         };
         let tab = page.tab().await.unwrap();
         page.lighten(&tab).await;
@@ -994,20 +1078,127 @@ mod tests {
         assert_eq!(*sent.lock().unwrap(), before_the_light_page);
     }
 
-    #[test]
-    fn a_message_socket_outside_the_page_counts_as_connected() {
-        let clock = ParkClock::new();
-        let in_page = Sockets {
-            messages: None,
-            calls: Some(true),
+    /// A light page with a token that lasts, and a browser that can sleep.
+    struct SleepyHost {
+        cookies: Value,
+        asked: Arc<std::sync::Mutex<Vec<String>>>,
+        asleep: std::sync::atomic::AtomicBool,
+    }
+
+    impl PageHost for SleepyHost {
+        fn in_use(&self) -> bool {
+            false
+        }
+
+        fn page(&self) -> BoxFuture<'_, Option<Option<PersonalPage>>> {
+            let (id, parked) = ("1".to_owned(), true);
+            Box::pin(async move { Some(Some(PersonalPage { id, parked })) })
+        }
+
+        fn open(&self) -> BoxFuture<'_, session::Result<Option<OpenedTab>>> {
+            let mut tab = session::TabChannel::new(false);
+            let (asked, cookies) = (Arc::clone(&self.asked), self.cookies.clone());
+            Box::pin(async move {
+                tokio::spawn(async move {
+                    while let Some(call) = tab.commands.recv().await {
+                        asked.lock().unwrap().push(call.method.to_string());
+                        call.respond(Ok(cookies.clone()));
+                    }
+                });
+                Ok(Some((tab.control, tab.events)))
+            })
+        }
+
+        fn asleep(&self) -> bool {
+            self.asleep.load(std::sync::atomic::Ordering::SeqCst)
+        }
+
+        fn sleep<'a>(
+            &'a self,
+            still_idle: &'a (dyn Fn() -> bool + Send + Sync),
+        ) -> BoxFuture<'a, bool> {
+            let idle = still_idle();
+            self.asked.lock().unwrap().push("sleep".into());
+            self.asleep.store(idle, std::sync::atomic::Ordering::SeqCst);
+            Box::pin(async move { idle })
+        }
+    }
+
+    fn sleepy_page(cookies: Value, may_sleep: bool) -> (Page, Arc<std::sync::Mutex<Vec<String>>>) {
+        let asked = Arc::<std::sync::Mutex<Vec<String>>>::default();
+        let host = SleepyHost {
+            cookies,
+            asked: Arc::clone(&asked),
+            asleep: false.into(),
         };
-        assert!(!in_page.clone().or_outside(&clock).connected(true));
-        let messages = clock.follow_socket(MESSAGE_SOCKET);
-        assert!(!in_page.clone().or_outside(&clock).connected(true));
+        let page = Page {
+            host: Arc::new(host),
+            clock: ParkClock::new(),
+            log: app_base::diagnostics::SessionDiagnostics::default(),
+            may_sleep,
+        };
+        (page, asked)
+    }
+
+    fn key_cookie() -> Value {
+        let cookie = json!({"name": session::msal_key::MSAL_KEY_COOKIE, "value": "key",
+            "domain": "teams.live.com", "path": "/", "secure": true});
+        json!({ "cookies": [cookie] })
+    }
+
+    #[tokio::test]
+    async fn the_browser_sleeps_only_when_messages_and_calls_arrive_without_it() {
+        let later = Instant::now() + Duration::from_secs(600);
+        let (page, asked) = sleepy_page(key_cookie(), true);
+        page.rest(later).await;
+        let messages = page.clock.follow_socket(MESSAGE_SOCKET);
         messages.set_ready(true);
-        assert!(in_page.or_outside(&clock).connected(true));
+        page.rest(later).await;
+        let calls = page.clock.follow_socket(CALL_SOCKET);
+        page.rest(later).await;
+        calls.set_ready(true);
+        page.rest(Instant::now()).await;
+        page.clock.hold(true);
+        page.rest(later).await;
+        page.clock.hold(false);
+        let script = page.clock.lease().await;
+        page.rest(later).await;
+        assert!(asked.lock().unwrap().is_empty(), "nothing may sleep yet");
+        drop(script);
+        page.rest(later).await;
+        assert!(page.host.asleep());
+        assert_eq!(
+            *asked.lock().unwrap(),
+            ["Storage.getCookies", "Storage.setCookies", "sleep"],
+            "the key of the token cache is kept first"
+        );
+        // Looking at the page would wake the browser again.
+        page.poll(&mut Watch::default()).await;
+        assert_eq!(asked.lock().unwrap().len(), 3);
+    }
+
+    #[tokio::test]
+    async fn the_browser_stays_up_without_the_switch_or_the_key_of_the_token_cache() {
+        let later = Instant::now() + Duration::from_secs(600);
+        for (cookies, may_sleep) in [(key_cookie(), false), (json!({ "cookies": [] }), true)] {
+            let (page, _) = sleepy_page(cookies, may_sleep);
+            let sockets = [MESSAGE_SOCKET, CALL_SOCKET].map(|name| page.clock.follow_socket(name));
+            sockets.iter().for_each(|socket| socket.set_ready(true));
+            page.rest(later).await;
+            assert!(!page.host.asleep());
+        }
+    }
+
+    #[test]
+    fn a_socket_outside_the_page_counts_as_connected() {
+        let clock = ParkClock::new();
+        let messages = clock.follow_socket(MESSAGE_SOCKET);
+        let none = Sockets::default();
+        assert!(!none.clone().or_outside(&clock).connected(false));
+        messages.set_ready(true);
+        assert!(none.clone().or_outside(&clock).connected(false));
         assert!(
-            !Sockets::default().or_outside(&clock).connected(true),
+            !none.or_outside(&clock).connected(true),
             "calls in the page are gone"
         );
     }

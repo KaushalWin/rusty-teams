@@ -40,6 +40,11 @@ pub(crate) enum UiRequest {
         app: App,
         held: bool,
     },
+    /// Closes the view of a personal account until the next call, and answers whether it did.
+    #[cfg(windows)]
+    Sleep {
+        done: tokio::sync::oneshot::Sender<bool>,
+    },
     Retry,
     /// Shows the sign-in window. `force` brings a visible window forward and reopens one the
     /// user closed; without it the window is shown once until the session is online again.
@@ -76,6 +81,8 @@ pub struct HostState {
     pub(crate) sign_in_pending: HashSet<App>,
     /// True while any host window is visible on screen.
     pub login_visible: bool,
+    /// The views are closed until something needs them.
+    pub asleep: bool,
     /// Counts finished view loads and wakes, so a waiter tells an outcome from a url change.
     pub settled: u64,
 }
@@ -254,6 +261,17 @@ impl WebViewTransport {
         Ok(Some((channel.control, channel.events)))
     }
 
+    pub fn asleep(&self) -> bool {
+        self.state.borrow().asleep
+    }
+
+    /// Closes the view of a personal account when nothing uses it. Any call brings it back.
+    #[cfg(windows)]
+    pub async fn sleep(&self) -> bool {
+        let (done, slept) = tokio::sync::oneshot::channel();
+        self.send(UiRequest::Sleep { done }).is_ok() && slept.await.unwrap_or(false)
+    }
+
     fn touch(&self) {
         if let Some(clock) = &self.park_clock {
             clock.touch();
@@ -320,6 +338,11 @@ impl Transport for WebViewTransport {
 
     fn park_clock(&self) -> Option<Arc<ParkClock>> {
         self.park_clock.clone()
+    }
+
+    /// Only of a personal account: the host of a work account wakes by itself.
+    fn resting(&self) -> bool {
+        self.park_clock.is_some() && self.asleep()
     }
 
     fn lease_page(&self, _app: App) -> BoxFuture<'_, Option<PageLease>> {
