@@ -10,6 +10,7 @@ use super::RealtimeConfig;
 use super::callback::{CallbackReply, TrouterCallback, decode_callback, reply_expression};
 use super::event::{RealtimeEvent, StatusEvent, StatusKind, decode_payload_for};
 use super::host::ic3_scope;
+use super::native::NativeTrouter;
 
 pub(super) const DEFAULT_GLOBAL_NAME: &str = "__chatsvcTrouter";
 pub(super) const DEFAULT_BINDING_NAME: &str = "__chatsvcRealtime";
@@ -82,7 +83,6 @@ impl PageScript {
     }
 
     /// Personal mode primes the SkypeToken inside the page, then hands it to the worker.
-    /// The token is never returned to Rust (ADR 0031).
     fn personal_ensure_body(&self) -> String {
         format!(
             "const auth = (async () => {{\n\
@@ -282,6 +282,27 @@ impl Runner {
         }
     }
 
+    /// The page client in place of a native one that cannot connect.
+    pub(super) fn take_over(trouter: NativeTrouter) -> Self {
+        let script = PageScript::new(&trouter.config);
+        Runner::new(
+            trouter.session,
+            trouter.config,
+            script,
+            trouter.host,
+            trouter.registrar,
+            trouter.output,
+            trouter.callbacks,
+            trouter.activity,
+            trouter.resend,
+        )
+    }
+
+    /// [`Runner::run`] that attaches to the page itself.
+    pub(super) async fn run_detached(self, stop: oneshot::Receiver<oneshot::Sender<()>>) {
+        self.run(None, stop).await;
+    }
+
     pub(super) async fn ensure(&mut self) -> session::Result<Value> {
         let args = json!({
             "host": self.host,
@@ -317,10 +338,10 @@ impl Runner {
 
     pub(super) async fn run(
         mut self,
-        first: Attached,
+        first: Option<Attached>,
         mut stop: oneshot::Receiver<oneshot::Sender<()>>,
     ) {
-        let mut attached = Some(first);
+        let mut attached = first;
         let mut backoff = Duration::from_secs(1);
         let retry_signal = self.config.retry.clone();
         loop {

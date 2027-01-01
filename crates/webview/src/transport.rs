@@ -318,6 +318,10 @@ impl Transport for WebViewTransport {
         })
     }
 
+    fn park_clock(&self) -> Option<Arc<ParkClock>> {
+        self.park_clock.clone()
+    }
+
     fn lease_page(&self, _app: App) -> BoxFuture<'_, Option<PageLease>> {
         Box::pin(async move {
             match &self.park_clock {

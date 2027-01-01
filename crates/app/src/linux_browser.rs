@@ -1834,6 +1834,10 @@ impl session::Transport for LinuxTransport {
         self.inner.hold(app, held)
     }
 
+    fn park_clock(&self) -> Option<Arc<session::ParkClock>> {
+        Some(self.park.clone())
+    }
+
     fn resting(&self) -> bool {
         self.browser.is_asleep()
     }

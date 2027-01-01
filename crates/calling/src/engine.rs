@@ -86,6 +86,8 @@ pub fn personal_calling_realtime_config(ringable: bool, instance: InstanceNames)
         ringable,
         host: Some(chatsvc::realtime::PERSONAL_TROUTER_HOST.to_owned()),
         default_host: chatsvc::realtime::PERSONAL_TROUTER_HOST.to_owned(),
+        // Calls of a personal account stay in the page (ADR 0151).
+        native: false,
         ..RealtimeConfig::personal()
     }
 }
@@ -1176,6 +1178,11 @@ mod tests {
             callback_base("https://h/v4/f/abc/unifiedPresenceService"),
             "https://h/v4/f/abc/"
         );
+    }
+
+    #[test]
+    fn the_calls_of_a_personal_account_stay_in_its_page() {
+        assert!(!personal_calling_realtime_config(true, calling_instance_names()).native);
     }
 
     #[test]

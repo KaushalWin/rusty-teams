@@ -391,6 +391,22 @@ pub(super) fn forget(session: &Session) {
     *session.extension::<Arc<Credentials>>().state() = State::default();
 }
 
+#[cfg(test)]
+pub(crate) fn hold_for_test(session: &Session, skype: &str, lasts: Duration) {
+    let token = |secret: &str| Token {
+        secret: secret.to_owned(),
+        until: SystemTime::now() + lasts,
+    };
+    let grant = Grant {
+        home: "home-a".into(),
+        sign_in: session::parse_personal_sign_in(&json!({"ready": true})),
+        auth: token("auth-secret"),
+        middle: None,
+    };
+    let credentials = session.extension::<Arc<Credentials>>();
+    credentials.keep(grant, token(skype), None);
+}
+
 /// A Skype token for a socket. `refused` is the one the service did not take.
 pub async fn skype_token(session: &Session, refused: Option<&str>) -> Option<String> {
     if !session.sends_direct() || session.is_revoked() {

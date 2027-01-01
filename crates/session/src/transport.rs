@@ -70,6 +70,12 @@ pub trait Transport: Send + Sync {
         None
     }
 
+    /// The clock of a host that moves the hidden page on its own. Clients outside the page tell it
+    /// about their sockets.
+    fn park_clock(&self) -> Option<Arc<crate::ParkClock>> {
+        None
+    }
+
     /// Taken for every script run in the page; waits while the host navigates it. `None` when the
     /// host never navigates this app's page on its own, or copes with a cut request.
     fn lease_page(&self, _app: App) -> BoxFuture<'_, Option<PageLease>> {

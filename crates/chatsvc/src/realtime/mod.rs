@@ -26,7 +26,7 @@ pub use liveness::{Confirmed, Liveness};
 pub use runner::wait_pending_cleanup;
 
 use crate::error::Result;
-use native::NativeTrouter;
+use native::{Finished, NativeTrouter};
 use runner::{Runner, attach};
 
 const STOP_TIMEOUT: Duration = Duration::from_secs(15);
@@ -106,13 +106,12 @@ pub struct Realtime {
 }
 
 impl RealtimeConfig {
-    /// Teams Free realtime: page-fetch only, in-page SkypeToken, no work auth or host discovery.
+    /// Teams Free realtime: its own Skype token, no work auth or host discovery.
     pub fn personal() -> Self {
         RealtimeConfig {
             app: App::Personal,
             default_host: PERSONAL_TROUTER_HOST.to_owned(),
             discover_host: false,
-            native: false,
             initially_active: true,
             instance: InstanceNames {
                 global: "__chatsvcPersonalTrouter".to_owned(),
@@ -143,12 +142,17 @@ impl Realtime {
             output: callback_output,
             replies,
         };
-        // Personal must never touch the work IC3 token, even when TEAMS_PAGE_TROUTER is unset.
+        // Personal must never touch the work IC3 token. Without a Skype token of its own in memory
+        // it stays in the page (ADR 0153).
         log::info!(
             "realtime: starting trouter host {host}, registrar host {}",
             crate::endpoints::registrar_host(&registrar)
         );
-        let native = config.native && config.app != App::Personal;
+        let native = config.native
+            && (config.app != App::Personal
+                || crate::personal::direct::skype_token(&session, None)
+                    .await
+                    .is_some());
         let liveness = if native {
             Liveness::checked()
         } else {
@@ -167,7 +171,21 @@ impl Realtime {
                 liveness.clone(),
             );
             trouter.token().await?;
-            tokio::spawn(trouter.run(stop_receiver))
+            let mut stop_receiver = stop_receiver;
+            tokio::spawn(async move {
+                match trouter.run(&mut stop_receiver).await {
+                    Finished::Stopped(Some(done)) => {
+                        let _ = done.send(());
+                    }
+                    Finished::Stopped(None) => {}
+                    Finished::HandOver(trouter) => {
+                        log::warn!("realtime: no socket from here, the page connects instead");
+                        Runner::take_over(*trouter)
+                            .run_detached(stop_receiver)
+                            .await;
+                    }
+                }
+            })
         } else {
             let script = runner::PageScript::new(&config);
             let attached = attach(&session, &script, config.app).await?;
@@ -186,7 +204,7 @@ impl Realtime {
                 attached.shutdown().await;
                 return Err(error.into());
             }
-            tokio::spawn(runner.run(attached, stop_receiver))
+            tokio::spawn(runner.run(Some(attached), stop_receiver))
         };
         Ok(Realtime {
             host,

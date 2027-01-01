@@ -6,7 +6,7 @@
 //! - The page's own scripts need a Teams access token that only the running web app renews. The
 //!   full page comes back shortly before the token ends, and the light one follows once there is a
 //!   new token. The web app renews no token that is still good, so an earlier reload is no use.
-//! - The message socket lives in the page, and so would one for calls. After each change to the
+//! - A socket for messages or calls can live in the page. After each change to the
 //!   light page this checks that they are back, which takes a working sign-in. If not, the full
 //!   page returns, and after `MAX_PARK_FAILURES` the tab stays on it until the next start.
 //! - No navigation without a network: it would trade a working page for an error page.
@@ -127,6 +127,9 @@ impl Tokens {
     }
 }
 
+/// The global name of the client for messages, in the page or outside it.
+const MESSAGE_SOCKET: &str = "__chatsvcPersonalTrouter";
+
 #[derive(Debug, Clone, Default, PartialEq, Eq, Deserialize)]
 #[serde(default)]
 struct Sockets {
@@ -138,6 +141,14 @@ impl Sockets {
     /// `with_calls` tells whether the page had a socket for calls before it was changed.
     fn connected(&self, with_calls: bool) -> bool {
         self.messages == Some(true) && self.calls.unwrap_or(!with_calls)
+    }
+
+    /// A message socket outside the page counts in place of the one in it.
+    fn or_outside(self, clock: &ParkClock) -> Self {
+        Sockets {
+            messages: clock.socket_ready(MESSAGE_SOCKET).or(self.messages),
+            ..self
+        }
     }
 }
 
@@ -469,7 +480,7 @@ impl Page {
             }
             Step::Lighten => {
                 let sockets = self.read::<Sockets>(SOCKETS_EXPRESSION).await;
-                let sockets = sockets.unwrap_or_default();
+                let sockets = sockets.unwrap_or_default().or_outside(&self.clock);
                 if !sockets.connected(false) || !self.online().await {
                     return;
                 }
@@ -604,6 +615,7 @@ impl Page {
             if let Ok(Some(read)) = tokio::time::timeout(left, reading).await {
                 sockets = read;
             }
+            sockets = sockets.or_outside(&self.clock);
             if sockets.connected(with_calls) {
                 let tokens = self.read::<Tokens>(&TOKENS_EXPRESSION).await;
                 if tokens.is_none_or(|tokens| tokens.sign_in.is_none()) {
@@ -980,5 +992,23 @@ mod tests {
             "ServiceWorker.stopAllWorkers",
         ];
         assert_eq!(*sent.lock().unwrap(), before_the_light_page);
+    }
+
+    #[test]
+    fn a_message_socket_outside_the_page_counts_as_connected() {
+        let clock = ParkClock::new();
+        let in_page = Sockets {
+            messages: None,
+            calls: Some(true),
+        };
+        assert!(!in_page.clone().or_outside(&clock).connected(true));
+        let messages = clock.follow_socket(MESSAGE_SOCKET);
+        assert!(!in_page.clone().or_outside(&clock).connected(true));
+        messages.set_ready(true);
+        assert!(in_page.or_outside(&clock).connected(true));
+        assert!(
+            !Sockets::default().or_outside(&clock).connected(true),
+            "calls in the page are gone"
+        );
     }
 }

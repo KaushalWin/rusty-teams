@@ -15,11 +15,12 @@ use tokio_tungstenite::{Connector, MaybeTlsStream, WebSocketStream, client_async
 
 use super::RealtimeConfig;
 use super::callback::{CallbackReply, decode_callback};
-use super::event::{RealtimeEvent, StatusEvent, StatusKind, decode_payload};
-use super::host::ic3_scope;
+use super::event::{RealtimeEvent, StatusEvent, StatusKind, decode_payload_for};
+use super::host::{PERSONAL_REGISTRAR, ic3_scope};
 use super::liveness::Liveness;
 use super::proxy::{connect_through, proxy_for};
 use super::runner::CallbackPipes;
+use crate::personal::direct;
 
 const UI_VERSION: &str = "1415/26091712213";
 const CLIENT_VERSION: &str = "2026.36.01.1";
@@ -44,6 +45,8 @@ const PROXY_TIMEOUT: Duration = Duration::from_secs(8);
 const MAX_BACKOFF: Duration = Duration::from_secs(30);
 /// The loss reason while Microsoft refuses a token until the user signs in or Teams renews the login.
 const LOGIN_REFUSED: &str = "login_refused";
+/// A personal socket that failed this often in a row goes to the page, where the browser connects.
+const HAND_OVER_AFTER: u32 = 5;
 const ACTIVITY_DEBOUNCE: Duration = Duration::from_secs(1);
 const ACTIVITY_ACK_TIMEOUT: Duration = Duration::from_secs(10);
 const CALLBACK_REPLY_TIMEOUT: Duration = Duration::from_secs(5);
@@ -87,9 +90,16 @@ pub(super) fn parse_frame(text: &str) -> Option<Frame<'_>> {
     })
 }
 
-pub(super) fn socket_url(host: &str, endpoint_id: &str, correlation: &str, now_ms: u128) -> String {
+pub(super) fn socket_url(
+    host: &str,
+    endpoint_id: &str,
+    correlation: &str,
+    now_ms: u128,
+    personal: bool,
+) -> String {
+    let client = if personal { "SkypeSpaces" } else { "TeamsCDL" };
     let client_info =
-        json!({"cv": CLIENT_VERSION, "ua": "TeamsCDL", "hr": "", "v": UI_VERSION}).to_string();
+        json!({"cv": CLIENT_VERSION, "ua": client, "hr": "", "v": UI_VERSION}).to_string();
     format!(
         "wss://{host}/v4/c?tc={}&timeout=40&epid={endpoint_id}&ccid=&cor_id={correlation}&con_num={now_ms}_0",
         percent_encode(&client_info)
@@ -129,6 +139,42 @@ pub(super) fn registration_body(ringable: bool, endpoint_id: &str, surl: &str) -
         "registrationId": endpoint_id, "nodeId": "",
         "transports": {"TROUTER": [{"context": "", "path": surl, "ttl": 3600}]},
     })
+}
+
+/// Teams Free registers the message socket with the names of its calling client, as its page does.
+fn personal_registration_body(endpoint_id: &str, surl: &str) -> Value {
+    let mut body = registration_body(true, endpoint_id, surl);
+    let description = &mut body["clientDescription"];
+    description["platform"] = json!("edgeChromium");
+    description["templateKey"] = json!("TFLSkypeSpacesWeb_2.0");
+    if let Some(description) = description.as_object_mut() {
+        description.remove("productContext");
+    }
+    body
+}
+
+fn personal_registrar_headers(token: &str) -> Vec<(String, String)> {
+    vec![
+        ("X-Skypetoken".to_owned(), token.to_owned()),
+        (
+            "Accept".to_owned(),
+            "application/json, text/javascript".to_owned(),
+        ),
+    ]
+}
+
+/// The first frame of the client. Teams Free takes the Skype token, work the IC3 one.
+fn authenticate_frame(token: &str, personal: bool) -> String {
+    let mut headers = json!({"X-Ms-Test-User": "False", "X-MS-Migration": "True"});
+    if personal {
+        headers["X-Skypetoken"] = json!(token);
+    } else {
+        headers["Authorization"] = json!(format!("Bearer {token}"));
+    }
+    format!(
+        "5:::{}",
+        json!({"name": "user.authenticate", "args": [{"headers": headers}]})
+    )
 }
 
 fn header_value(headers: &Value, name: &str) -> Option<String> {
@@ -358,12 +404,20 @@ enum Ended {
     },
 }
 
+/// How a client ended, and what the page client needs to take over.
+pub(super) enum Finished {
+    Stopped(Option<oneshot::Sender<()>>),
+    /// The socket of a personal account does not work from here although the network does.
+    HandOver(Box<NativeTrouter>),
+}
+
 /// Trouter over a websocket of its own; only the token lookup and the registrar calls run in the app tab, which may stay parked.
+/// For a personal account the registrar calls go out from here as well.
 pub(super) struct NativeTrouter {
     pub session: Session,
     pub config: RealtimeConfig,
     pub host: String,
-    registrar: String,
+    pub registrar: String,
     pub output: mpsc::UnboundedSender<RealtimeEvent>,
     pub callbacks: CallbackPipes,
     pub activity: watch::Receiver<bool>,
@@ -379,6 +433,13 @@ pub(super) struct NativeTrouter {
     registered_at: Option<tokio::time::Instant>,
     registration_may_exist: bool,
     liveness: Liveness,
+    /// The Skype token in use, personal only: a refusal names it, and the end of the registration
+    /// needs it.
+    skype_token: Option<String>,
+    /// Connects in a row that did not get ready.
+    failures: u32,
+    /// Tells the host of the personal page that events arrive without it.
+    socket_state: Option<session::SocketState>,
     #[cfg(test)]
     test_plain_ws: bool,
 }
@@ -413,6 +474,14 @@ impl NativeTrouter {
         liveness: Liveness,
     ) -> Self {
         let retry_signal = config.retry.clone();
+        let registrar = match config.app {
+            App::Personal => PERSONAL_REGISTRAR.to_owned(),
+            _ => registrar,
+        };
+        let socket_state = (config.app == App::Personal)
+            .then(|| session.transport().park_clock())
+            .flatten()
+            .map(|clock| clock.follow_socket(&config.instance.global));
         NativeTrouter {
             session,
             config,
@@ -432,12 +501,68 @@ impl NativeTrouter {
             registered_at: None,
             registration_may_exist: false,
             liveness,
+            skype_token: None,
+            failures: 0,
+            socket_state,
             #[cfg(test)]
             test_plain_ws: false,
         }
     }
 
+    fn is_personal(&self) -> bool {
+        self.config.app == App::Personal
+    }
+
+    fn tell_host(&self, ready: bool) {
+        if let Some(state) = &self.socket_state {
+            state.set_ready(ready);
+        }
+    }
+
+    /// The Skype token of the personal account, never the work one.
+    async fn personal_token(&mut self) -> session::Result<String> {
+        let refused = std::mem::take(&mut self.force_refresh)
+            .then(|| self.skype_token.clone())
+            .flatten();
+        let token = direct::skype_token(&self.session, refused.as_deref()).await;
+        if self.session.is_revoked() {
+            return Err(session::Error::LoginRequired(
+                session::PERSONAL_SESSION_WITHDRAWN.into(),
+            ));
+        }
+        if token.is_some() {
+            self.skype_token.clone_from(&token);
+        }
+        token.ok_or_else(|| {
+            self.refused_refresh_at = None;
+            session::Error::NoFreshToken {
+                scope: "the personal live connection".into(),
+                detail: String::new(),
+            }
+        })
+    }
+
+    /// Whether requests reach the service while the socket does not. Offline the page could not
+    /// connect either, and neither could it without a sign-in: that one is waited for here.
+    async fn only_the_socket_fails(&self) -> bool {
+        if direct::skype_token(&self.session, None).await.is_none()
+            && !direct::sign_in(&self.session)
+                .await
+                .is_ok_and(|sign_in| sign_in.ready)
+        {
+            return false;
+        }
+        let request = Request::get(crate::personal::PERSONAL_ORIGIN);
+        matches!(
+            self.session.send_direct(&request).await,
+            Ok(session::DirectAnswer::Answered(answer)) if answer.status > 0
+        )
+    }
+
     pub(super) async fn token(&mut self) -> session::Result<String> {
+        if self.is_personal() {
+            return self.personal_token().await;
+        }
         // Held in Rust like the registrar's token for the same scope, so a reconnect or a
         // restarted start does not run another lookup in the tab.
         // A forced lookup skips the app's token cache. After one that failed, the next connect
@@ -454,23 +579,26 @@ impl NativeTrouter {
         token
     }
 
-    pub(super) async fn run(mut self, mut stop: oneshot::Receiver<oneshot::Sender<()>>) {
+    pub(super) async fn run(
+        mut self,
+        stop: &mut oneshot::Receiver<oneshot::Sender<()>>,
+    ) -> Finished {
         let retry_signal = self.retry_signal.clone();
         let output = self.output.clone();
         loop {
             let connected = tokio::select! {
                 connected = self.connect() => connected,
-                done = &mut stop => Err(ConnectStop::Stopped(done.ok())),
+                done = &mut *stop => Err(ConnectStop::Stopped(done.ok())),
                 _ = output.closed() => Err(ConnectStop::Stopped(None)),
             };
             let ended = match connected {
-                Ok(connection) => self.drive(connection, &mut stop).await,
+                Ok(connection) => self.drive(connection, stop).await,
                 Err(ConnectStop::Stopped(done)) => Ended::Stopped(done),
                 Err(ConnectStop::AuthRefused { permanent })
                     if permanent || !self.config.outlast_refused_login =>
                 {
                     self.unregister().await;
-                    return;
+                    return Finished::Stopped(None);
                 }
                 Err(ConnectStop::AuthRefused { .. }) => Ended::Lost {
                     was_ready: false,
@@ -481,17 +609,23 @@ impl NativeTrouter {
                     reason: "not_connected",
                 },
             };
+            self.tell_host(false);
             match ended {
                 Ended::Stopped(done) => {
                     self.unregister().await;
-                    if let Some(done) = done {
-                        let _ = done.send(());
-                    }
-                    return;
+                    return Finished::Stopped(done);
                 }
                 Ended::Lost { was_ready, reason } => {
                     if was_ready {
                         self.forward(&status_payload("disconnected", reason));
+                    }
+                    self.failures = if was_ready { 0 } else { self.failures + 1 };
+                    if self.is_personal()
+                        && self.failures >= HAND_OVER_AFTER
+                        && self.only_the_socket_fails().await
+                    {
+                        self.unregister().await;
+                        return Finished::HandOver(Box::new(self));
                     }
                     // A caller waits for proof: the new socket gives it, so connect at once.
                     let delay = if reason == NO_PROOF {
@@ -504,12 +638,9 @@ impl NativeTrouter {
                     };
                     tokio::select! {
                         _ = sleep(delay) => {}
-                        done = &mut stop => {
+                        done = &mut *stop => {
                             self.unregister().await;
-                            if let Ok(done) = done {
-                                let _ = done.send(());
-                            }
-                            return;
+                            return Finished::Stopped(done.ok());
                         }
                         _ = async {
                             match &retry_signal {
@@ -521,7 +652,7 @@ impl NativeTrouter {
                         _ = self.liveness.asked() => self.retry = 0,
                         _ = self.output.closed() => {
                             self.unregister().await;
-                            return;
+                            return Finished::Stopped(None);
                         },
                     }
                 }
@@ -571,6 +702,7 @@ impl NativeTrouter {
             &self.endpoint_id,
             &uuid::Uuid::new_v4().to_string(),
             now_ms() as u128,
+            self.is_personal(),
         );
         let socket = match timeout(CONNECT_TIMEOUT, async {
             #[cfg(test)]
@@ -750,10 +882,8 @@ impl NativeTrouter {
         };
         match frame.kind {
             '1' => {
-                let authenticate = json!({"name": "user.authenticate", "args": [{"headers": {
-                    "X-Ms-Test-User": "False", "Authorization": format!("Bearer {}", connection.token), "X-MS-Migration": "True",
-                }}]});
-                send(connection, format!("5:::{authenticate}")).await?;
+                let frame = authenticate_frame(&connection.token, self.is_personal());
+                send(connection, frame).await?;
             }
             '2' => send(connection, "2::".to_owned()).await?,
             // Trouter refuses a stale or revoked IC3 token with `0:::{"reason":"unauthorized"}`
@@ -789,6 +919,7 @@ impl NativeTrouter {
                             return Err("frame_refused");
                         }
                         connection.ready = true;
+                        self.tell_host(true);
                         self.retry = 0;
                         self.transmit_activity(connection, false).await?;
                         let endpoint = json!({"channel": "endpoint", "endpointId": self.endpoint_id, "trouterUri": format!("{}/unifiedPresenceService", self.surl)});
@@ -954,6 +1085,9 @@ impl NativeTrouter {
         if !surl.is_empty() {
             self.surl = surl.to_owned();
         }
+        if self.is_personal() {
+            return self.register_personal().await;
+        }
         let mut request = Request::with_body(
             Method::Post,
             self.registrar.clone(),
@@ -994,8 +1128,54 @@ impl NativeTrouter {
         }
     }
 
+    /// Like the page does it: the Skype token and nothing of the work registration.
+    async fn register_personal(&mut self) -> Result<(), String> {
+        // A registration is renewed for hours on one socket, longer than its first token lasts.
+        let token = match timeout(TOKEN_TIMEOUT, self.personal_token()).await {
+            Ok(Ok(token)) => token,
+            _ => return Err("registrar_no_token".to_owned()),
+        };
+        let mut request = Request::with_body(
+            Method::Post,
+            self.registrar.clone(),
+            personal_registration_body(&self.endpoint_id, &self.surl),
+        );
+        request.headers = personal_registrar_headers(&token);
+        match timeout(REGISTER_TIMEOUT, self.session.send_direct(&request)).await {
+            Ok(Ok(session::DirectAnswer::Answered(answer))) => {
+                self.registration_may_exist |=
+                    answer.is_success() || matches!(answer.status, 0 | 408 | 500..);
+                if answer.is_success() {
+                    self.registered_at = Some(tokio::time::Instant::now());
+                    return Ok(());
+                }
+                if matches!(answer.status, 401 | 403) {
+                    self.force_refresh = true;
+                }
+                Err(match answer.status {
+                    0 => "registrar_failed".to_owned(),
+                    status => format!("registrar_http_{status}"),
+                })
+            }
+            Ok(_) => Err("registrar_failed".to_owned()),
+            Err(_) => {
+                self.registration_may_exist = true;
+                Err("registrar_timed_out".to_owned())
+            }
+        }
+    }
+
     async fn unregister(&self) {
         if !self.registration_may_exist {
+            return;
+        }
+        if self.is_personal() {
+            let Some(token) = &self.skype_token else {
+                return;
+            };
+            let mut request = Request::delete(format!("{}/{}", self.registrar, self.endpoint_id));
+            request.headers = vec![("X-Skypetoken".to_owned(), token.clone())];
+            let _ = timeout(STOP_STEP_TIMEOUT, self.session.send_direct(&request)).await;
             return;
         }
         let mut request = Request::get(format!("{}/{}", self.registrar, self.endpoint_id));
@@ -1011,7 +1191,7 @@ impl NativeTrouter {
             let _ = self.callbacks.output.send(callback);
             return;
         }
-        if let Ok(event) = decode_payload(payload) {
+        if let Ok(event) = decode_payload_for(payload, self.is_personal()) {
             if let RealtimeEvent::Status(StatusEvent {
                 kind: StatusKind::Error,
                 detail,
@@ -1116,6 +1296,108 @@ fn short(text: &str) -> String {
 #[cfg(test)]
 mod tests {
     use super::*;
+    use crate::realtime::decode_payload;
+
+    /// What the page worker of Teams Free sends: the address of its socket, its frames and its
+    /// registration.
+    fn page_worker() -> Value {
+        let worker =
+            super::super::runner::PageScript::new(&RealtimeConfig::personal()).worker_source;
+        let script = format!(
+            r#"global.window = globalThis;
+            window.top = window;
+            Object.defineProperty(globalThis, 'location', {{value: new URL('https://teams.live.com/v2/')}});
+            const stored = new Map([['__chatsvcPersonalEpid', 'endpoint']]);
+            Object.defineProperty(globalThis, 'sessionStorage', {{value: {{
+              getItem: (key) => stored.get(key) ?? null, setItem: (key, value) => stored.set(key, value), removeItem: () => {{}}}}}});
+            const seen = {{frames: [], requests: []}};
+            let socket;
+            globalThis.WebSocket = class {{
+              constructor(url) {{ seen.url = url; socket = this; this.readyState = 1; }}
+              send(text) {{ seen.frames.push(text); }}
+              close() {{}}
+            }};
+            globalThis.fetch = async (url, init) => {{
+              seen.requests.push({{url, method: init.method, headers: init.headers, body: init.body ? JSON.parse(init.body) : null}});
+              return new Response('');
+            }};
+            {worker}
+            const worker = window.__chatsvcPersonalTrouter;
+            worker.ensure({{token: 'skype', host: 'go.example', activity: 'active'}});
+            (async () => {{
+              await socket.onmessage({{data: '1::'}});
+              await socket.onmessage({{data: '5:::' + JSON.stringify({{name: 'trouter.connected', args: [{{surl: 'https://trouter.example/v4/f/a'}}]}})}});
+              await new Promise((resolve) => setTimeout(resolve, 20));
+              await worker.stop();
+              process.stdout.write(JSON.stringify(seen));
+              process.exit(0);
+            }})();"#
+        );
+        let output = std::process::Command::new("node")
+            .args(["-e", &script])
+            .output()
+            .expect("node runs the page worker");
+        serde_json::from_slice(&output.stdout)
+            .unwrap_or_else(|_| panic!("{}", String::from_utf8_lossy(&output.stderr)))
+    }
+
+    /// The address of a socket as its host with its path, its client description and its other
+    /// parameters. The order of the keys in the description carries no meaning, and the
+    /// correlation id and the time differ for each connection.
+    fn comparable(address: &str) -> (String, Value, Vec<(String, String)>) {
+        let address = url::Url::parse(address).unwrap();
+        let (client, others): (Vec<_>, Vec<_>) = address
+            .query_pairs()
+            .into_owned()
+            .filter(|(name, _)| name != "cor_id" && name != "con_num")
+            .partition(|(name, _)| name == "tc");
+        (
+            format!("{}{}", address.host_str().unwrap(), address.path()),
+            serde_json::from_str(&client[0].1).unwrap(),
+            others,
+        )
+    }
+
+    #[test]
+    fn the_personal_socket_speaks_as_the_page_worker() {
+        let page = page_worker();
+        let address = page["url"].as_str().unwrap();
+        assert_eq!(
+            comparable(address),
+            comparable(&socket_url("go.example", "endpoint", "", 0, true))
+        );
+        let frame = |text: &str| -> Value {
+            serde_json::from_str(text.strip_prefix("5:::").unwrap()).unwrap()
+        };
+        assert_eq!(
+            frame(page["frames"][0].as_str().unwrap()),
+            frame(&authenticate_frame("skype", true))
+        );
+        let registration = &page["requests"][0];
+        assert_eq!(registration["url"], PERSONAL_REGISTRAR);
+        assert_eq!(
+            registration["body"],
+            personal_registration_body("endpoint", "https://trouter.example/v4/f/a")
+        );
+        // The session adds the content type to a JSON body.
+        let mut headers: Map<String, Value> = personal_registrar_headers("skype")
+            .into_iter()
+            .map(|(name, value)| (name, Value::String(value)))
+            .collect();
+        headers.insert("Content-Type".into(), json!("application/json"));
+        assert_eq!(registration["headers"], Value::Object(headers));
+        let end = &page["requests"][1];
+        assert_eq!(end["method"], "DELETE");
+        assert_eq!(end["url"], format!("{PERSONAL_REGISTRAR}/endpoint"));
+        assert_eq!(end["headers"], json!({"X-Skypetoken": "skype"}));
+    }
+
+    #[test]
+    fn the_work_socket_keeps_its_own_client_and_token() {
+        assert!(socket_url("go.example", "e", "c", 1, false).contains("TeamsCDL"));
+        let frame = authenticate_frame("work", false);
+        assert!(frame.contains("Bearer work") && !frame.contains("X-Skypetoken"));
+    }
 
     mod drive {
         use super::super::*;
@@ -1141,6 +1423,15 @@ mod tests {
                 _apps: &'static [session::App],
             ) -> BoxFuture<'_, session::Result<Diagnosis>> {
                 Box::pin(async { Ok(Diagnosis::default()) })
+            }
+        }
+
+        async fn run_to_end(
+            trouter: NativeTrouter,
+            mut stop: oneshot::Receiver<oneshot::Sender<()>>,
+        ) {
+            if let Finished::Stopped(Some(done)) = trouter.run(&mut stop).await {
+                let _ = done.send(());
             }
         }
 
@@ -1216,6 +1507,67 @@ mod tests {
                 _replies: replies_sender,
                 _activity: activity_sender,
             }
+        }
+
+        #[tokio::test]
+        async fn a_personal_socket_waits_for_the_sign_in_and_takes_the_new_token() {
+            crate::test_log::watch();
+            let listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
+            let mut rig = rig(Duration::ZERO).await;
+            let trouter = &mut rig.trouter;
+            let config = SessionConfig::for_personal();
+            trouter.session = Session::with_transport(Arc::new(NoBrowser), config)
+                .await
+                .unwrap();
+            trouter.config = RealtimeConfig::personal();
+            trouter.host = listener.local_addr().unwrap().to_string();
+            // No plain HTTP leaves the app, so nothing registers in this test.
+            trouter.registrar = "http://127.0.0.1/registrations".to_owned();
+            trouter.test_plain_ws = true;
+            let session = trouter.session.clone();
+            // After a long sleep: the token ended, and nobody is signed in on the page.
+            direct::hold_for_test(&session, "skype-secret-old", Duration::ZERO);
+            assert!(trouter.token().await.is_err());
+            assert!(!trouter.only_the_socket_fails().await, "the page waits too");
+
+            direct::hold_for_test(&session, "skype-secret-new", Duration::from_secs(3600));
+            let server = tokio::spawn(async move {
+                let (stream, _) = listener.accept().await.unwrap();
+                let mut socket = tokio_tungstenite::accept_async(stream).await.unwrap();
+                socket.send(Message::text("1::")).await.unwrap();
+                let first = socket.next().await.unwrap().unwrap();
+                let connected = json!({"name": "trouter.connected",
+                    "args": [{"surl": "https://trouter.example/v4/f/a"}]});
+                let frame = format!("5:::{connected}");
+                socket.send(Message::text(frame)).await.unwrap();
+                while let Some(Ok(_)) = socket.next().await {}
+                first.into_text().unwrap().to_string()
+            });
+            let Ok(connection) = trouter.connect().await else {
+                panic!("the new token connects");
+            };
+            let (_stop_sender, mut stop) = oneshot::channel();
+            let ended = trouter.drive(connection, &mut stop).await;
+            assert!(
+                matches!(
+                    ended,
+                    Ended::Lost {
+                        was_ready: false,
+                        ..
+                    }
+                ),
+                "{ended:?}"
+            );
+            let first = timeout(Duration::from_secs(5), server)
+                .await
+                .unwrap()
+                .unwrap();
+            assert!(
+                first.contains(r#""X-Skypetoken":"skype-secret-new""#),
+                "{first}"
+            );
+            assert!(!first.contains("Bearer"), "{first}");
+            crate::test_log::assert_without(&["skype-secret"]);
         }
 
         const REFUSED: &str = r#"0:::{"reason":"unauthorized","claims":"Bearer realm=\"\""}"#;
@@ -1531,7 +1883,7 @@ mod tests {
                 Liveness::checked(),
             );
             let (stop_sender, stop_receiver) = oneshot::channel();
-            let task = tokio::spawn(trouter.run(stop_receiver));
+            let task = tokio::spawn(run_to_end(trouter, stop_receiver));
             entered.notified().await;
             // Drop only `stop_sender` (keeping `_events` alive) to specifically exercise the
             // `done = &mut stop => Err(RecvError)` branch during `connect()`.
@@ -1572,7 +1924,7 @@ mod tests {
                 Liveness::checked(),
             );
             let (_stop_sender, stop_receiver) = oneshot::channel();
-            let _task = tokio::spawn(trouter.run(stop_receiver));
+            let _task = tokio::spawn(run_to_end(trouter, stop_receiver));
             entered.notified().await;
             timeout(TOKEN_TIMEOUT + MAX_BACKOFF, entered.notified())
                 .await
@@ -1627,7 +1979,12 @@ mod tests {
             let spare = self::rig(Duration::ZERO).await;
             let client = std::mem::replace(&mut rig.trouter, spare.trouter);
             let (stop, stop_receiver) = oneshot::channel();
-            (tokio::spawn(client.run(stop_receiver)), seen, stop, rig)
+            (
+                tokio::spawn(run_to_end(client, stop_receiver)),
+                seen,
+                stop,
+                rig,
+            )
         }
 
         #[tokio::test(start_paused = true)]
@@ -1893,7 +2250,7 @@ mod tests {
             );
             trouter.test_plain_ws = true;
             let (stop_tx, stop_rx) = oneshot::channel();
-            let task = tokio::spawn(trouter.run(stop_rx));
+            let task = tokio::spawn(run_to_end(trouter, stop_rx));
             (listener, liveness, events, stop_tx, task)
         }
 
@@ -2058,7 +2415,13 @@ mod tests {
 
     #[test]
     fn the_socket_url_carries_the_endpoint_and_encoded_client_info() {
-        let url = socket_url("go-eu.trouter.teams.microsoft.com", "ep-1", "cor-1", 42);
+        let url = socket_url(
+            "go-eu.trouter.teams.microsoft.com",
+            "ep-1",
+            "cor-1",
+            42,
+            false,
+        );
         assert!(
             url.starts_with("wss://go-eu.trouter.teams.microsoft.com/v4/c?tc=%7B%22cv%22"),
             "{url}"

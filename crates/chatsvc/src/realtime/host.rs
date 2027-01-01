@@ -5,6 +5,9 @@ use super::RealtimeConfig;
 pub const DEFAULT_TROUTER_HOST: &str = "go-eu.trouter.teams.microsoft.com";
 /// Live-captured Teams Free bootstrap host (2026-12-03).
 pub const PERSONAL_TROUTER_HOST: &str = "go.trouter.teams.microsoft.com";
+/// Where the page worker registers on `teams.live.com`.
+pub(super) const PERSONAL_REGISTRAR: &str =
+    "https://edge.skype.com/registrar/prod/v2/registrations";
 const WORK_TROUTER_DOMAINS: [&str; 2] = [
     ".trouter.teams.microsoft.com",
     ".trouter.teams.microsoft.us",

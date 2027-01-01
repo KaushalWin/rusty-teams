@@ -24,6 +24,33 @@ pub struct ParkClock {
     page: Arc<tokio::sync::RwLock<()>>,
     /// Last open or wake. Park attempts do not reset this, so sleep can follow 180 s after the last call.
     last_open: Mutex<Instant>,
+    /// The sockets that run outside the page, oldest first, and whether events arrive on them.
+    sockets: Mutex<Vec<(u64, String, bool)>>,
+    next_socket: AtomicU64,
+}
+
+/// One socket outside the page, for as long as its client runs.
+pub struct SocketState {
+    clock: Arc<ParkClock>,
+    id: u64,
+}
+
+impl SocketState {
+    pub fn set_ready(&self, ready: bool) {
+        if let Ok(mut sockets) = self.clock.sockets.lock()
+            && let Some(socket) = sockets.iter_mut().find(|socket| socket.0 == self.id)
+        {
+            socket.2 = ready;
+        }
+    }
+}
+
+impl Drop for SocketState {
+    fn drop(&mut self) {
+        if let Ok(mut sockets) = self.clock.sockets.lock() {
+            sockets.retain(|socket| socket.0 != self.id);
+        }
+    }
 }
 
 impl ParkClock {
@@ -35,6 +62,8 @@ impl ParkClock {
             last_use: Mutex::new(Instant::now()),
             page: Arc::default(),
             last_open: Mutex::new(Instant::now()),
+            sockets: Mutex::default(),
+            next_socket: AtomicU64::new(0),
         })
     }
 
@@ -46,6 +75,25 @@ impl ParkClock {
     /// For a navigation: `None` while a script runs in the page.
     pub fn try_claim_page(&self) -> Option<tokio::sync::OwnedRwLockWriteGuard<()>> {
         self.page.clone().try_write_owned().ok()
+    }
+
+    /// Starts to follow a socket outside the page. It is not ready yet.
+    pub fn follow_socket(self: &Arc<Self>, name: &str) -> SocketState {
+        let id = self.next_socket.fetch_add(1, Ordering::Relaxed);
+        if let Ok(mut sockets) = self.sockets.lock() {
+            sockets.push((id, name.to_owned(), false));
+        }
+        SocketState {
+            clock: Arc::clone(self),
+            id,
+        }
+    }
+
+    /// Whether events arrive on the newest socket of this name outside the page. `None` without one.
+    pub fn socket_ready(&self, name: &str) -> Option<bool> {
+        let sockets = self.sockets.lock().ok()?;
+        let socket = sockets.iter().rev().find(|socket| socket.1 == name)?;
+        Some(socket.2)
     }
 
     pub fn held(&self) -> bool {
@@ -217,6 +265,20 @@ mod tests {
     fn a_browser_sleeps_only_after_the_sleep_window() {
         assert!(!clock_used(SLEEP_AFTER - Duration::from_secs(1)).sleep_due(Instant::now()));
         assert!(clock_used(SLEEP_AFTER).sleep_due(Instant::now()));
+    }
+
+    #[test]
+    fn a_client_that_ends_does_not_hide_its_successor() {
+        let clock = ParkClock::new();
+        let old = clock.follow_socket("messages");
+        let new = clock.follow_socket("messages");
+        new.set_ready(true);
+        old.set_ready(false);
+        assert_eq!(clock.socket_ready("messages"), Some(true));
+        drop(old);
+        assert_eq!(clock.socket_ready("messages"), Some(true));
+        drop(new);
+        assert_eq!(clock.socket_ready("messages"), None);
     }
 
     #[test]
