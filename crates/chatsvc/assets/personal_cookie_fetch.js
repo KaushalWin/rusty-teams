@@ -1,6 +1,6 @@
 // Personal Teams Free page-fetch on teams.live.com (ADR 0031).
-// Acquires a SkypeToken via consumer authz inside the page (never returned to Rust),
-// then calls chatsvc/CSA with X-Skypetoken (or AMS with skype_token). Cookies alone are not enough.
+// Acquires a SkypeToken via consumer authz inside the page, then calls chatsvc/CSA with
+// X-Skypetoken (or AMS with skype_token). Cookies alone are not enough.
 try {
   // Both attempts share the deadline. The authz request has its own timeout. Every request has
   // an end: the app does not navigate this page while a script runs in it.
@@ -496,6 +496,39 @@ try {
     }
     return await readResponse(response);
   };
+
+  // The access tokens of the active account for requests from Rust (ADR 0151). The refresh token
+  // stays here, and every token is the one of this account.
+  const grant = async () => {
+    const wanted = Date.now() + 10 * 60000;
+    const until = (token) => {
+      const stored = entries.find(([, entry]) => entry.credentialType === "AccessToken" && entry.secret === token);
+      if (stored) return Number(stored[1].expiresOn) * 1000;
+      const renewed = Object.values(cache.renewals || {}).find((renewal) => renewal.token === token);
+      return renewed ? renewed.until : 0;
+    };
+    const bearer = async (service) => {
+      const held = await bearerFor(service, currentIdentity, args.grant.refresh);
+      const lasting = (token) => (token && until(token) > Date.now() ? { token, until: until(token) } : null);
+      if (args.grant.refresh || (held && until(held) > wanted)) return lasting(held);
+      return lasting(await bearerFor(service, currentIdentity, true)) || lasting(held);
+    };
+    const home = currentIdentity.home;
+    if (!home || currentIdentity.ambiguous) return { status: 0, body: "no active account on the personal page" };
+    const [auth, middle] = await Promise.all([bearer("auth.fl"), bearer("mtsvc.fl")]);
+    const signIn = await __SIGN_IN__;
+    await readEntries();
+    const latest = activeHomeAccountId();
+    if (latest.ambiguous || latest.home !== home) return { status: 0, body: "the active account changed" };
+    if (!auth) return { status: 0, body: "no auth.fl.teams access token on the personal page" };
+    return { status: 200, body: { home, signIn, auth, middle } };
+  };
+  if (args.grant) return await grant();
+
+  // Rust holds tokens of `args.home`. A page that changed to another account must not send for it.
+  if (args.home && !currentIdentity.ambiguous && currentIdentity.home && currentIdentity.home !== args.home) {
+    return { status: 0, body: "another account is active on the personal page", accountChanged: true };
+  }
 
   const bodyOf = () => {
     if (typeof args.base64 === "string") {

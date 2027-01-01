@@ -16,6 +16,10 @@ impl Extensions {
             .downcast::<T>()
             .expect("an extension is stored under its own type id")
     }
+
+    pub(crate) fn clear(&self) {
+        self.0.lock().unwrap().clear();
+    }
 }
 
 #[cfg(test)]

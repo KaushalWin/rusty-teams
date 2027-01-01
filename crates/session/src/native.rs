@@ -144,6 +144,14 @@ pub(crate) fn page_may_retry(request: &Request, answer: &ApiResponse) -> bool {
     matches!(request.method, Method::Get) || reason.starts_with(NOT_CONNECTED)
 }
 
+/// What became of [`Session::send_direct`].
+#[derive(Debug)]
+pub enum DirectAnswer {
+    Answered(ApiResponse),
+    /// Nothing arrived at the server, or repeating it does no harm.
+    PageMaySend,
+}
+
 fn host_of(url: &str) -> String {
     reqwest::Url::parse(url)
         .ok()
@@ -561,6 +569,20 @@ impl NativeHttp {
             .await
             .ok()
             .filter(|(_, token)| usable_until(token, margin).is_some())
+    }
+
+    /// Sends a request that carries its own credential headers.
+    pub(crate) async fn send_as_is(&self, request: &Request) -> DirectAnswer {
+        let request = Request {
+            anonymous: true,
+            ..request.clone()
+        };
+        let answer = self.execute(&request, None).await;
+        if page_may_retry(&request, &answer) {
+            DirectAnswer::PageMaySend
+        } else {
+            DirectAnswer::Answered(answer)
+        }
     }
 
     async fn execute(&self, request: &Request, credential: Option<&(App, String)>) -> ApiResponse {

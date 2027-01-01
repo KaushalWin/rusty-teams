@@ -8,6 +8,7 @@ mod calendar;
 pub mod calling;
 pub mod chat;
 mod cookie_fetch;
+pub mod direct;
 pub mod files;
 pub mod hosts;
 pub mod media;

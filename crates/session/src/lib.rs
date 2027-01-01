@@ -38,7 +38,7 @@ pub use error::{
 };
 pub use events::{CallReason, TabChannel, TabCommand, TabControl, TabEvent, TabEvents};
 pub use forget_sign_in::{AfterForget, forget_sign_in_script, sign_in_again_script};
-pub use native::ensure_crypto_provider;
+pub use native::{DirectAnswer, ensure_crypto_provider};
 pub use page_script::token_acquirer_script;
 pub use park_clock::{MAX_PARK_FAILURES, ParkClock};
 pub use personal_account::{

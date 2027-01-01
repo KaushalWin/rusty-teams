@@ -82,6 +82,8 @@ pub mod team_admin;
 pub mod team_settings;
 pub mod teams_cdn;
 pub mod tenants;
+#[cfg(test)]
+mod test_log;
 pub mod thread_activity;
 pub mod transcript_settings;
 pub mod transcripts;

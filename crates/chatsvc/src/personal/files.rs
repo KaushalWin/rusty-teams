@@ -8,15 +8,14 @@ use base64::Engine as _;
 use base64::engine::general_purpose::STANDARD;
 use percent_encoding::{NON_ALPHANUMERIC, utf8_percent_encode};
 use serde_json::{Value, json};
-use session::{ApiResponse, App, Session};
+use session::{ApiResponse, Session};
 
-use super::cookie_fetch::PERSONAL_COOKIE_FETCH;
+use super::cookie_fetch::run_in_page;
 use super::media::unique_id;
 use super::protocol::{PersonalOperation, PersonalProtocol};
 use crate::ams::upload_allowance;
 use crate::error::{Error, Result};
 use crate::messages::ensure_success;
-use crate::pins::transport::skype_fetch_answer;
 
 const DRIVE: &str = "https://graph.microsoft.com/v1.0/me/drive";
 const FOLDER: &str = "Microsoft Teams Chat Files";
@@ -94,17 +93,8 @@ pub async fn delete_file(session: &Session, item_id: &str) -> Result<()> {
 async fn run(session: &Session, mut args: Value, allowance: Duration) -> Result<ApiResponse> {
     // A little less than the caller below waits, so the page's own answer arrives.
     args["timeoutMs"] = json!((PAGE_ALLOWANCE + allowance).as_millis() as u64);
-    let answer = session
-        .with_independent_page_queue()
-        .run_page_script_allowing(
-            App::Personal,
-            &PERSONAL_COOKIE_FETCH,
-            &args,
-            allowance,
-            true,
-        )
-        .await?;
-    let answer = skype_fetch_answer(answer);
+    let session = session.with_independent_page_queue();
+    let answer = run_in_page(&session, &args, allowance, true).await?;
     ensure_success(&answer)?;
     Ok(answer)
 }
@@ -231,6 +221,7 @@ fn uploaded_file(item: &Value) -> Result<PersonalFile> {
 #[cfg(test)]
 mod tests {
     use super::*;
+    use crate::personal::PERSONAL_COOKIE_FETCH;
 
     /// Runs the page script with these arguments: its answer and what it asked the services.
     fn in_page(args: &Value) -> Value {

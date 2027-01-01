@@ -4,6 +4,9 @@
 /// Origin of the personal web client.
 pub const PERSONAL_ORIGIN: &str = "https://teams.live.com";
 
+/// Trades the `auth.fl` access token of a personal account for its Skype token.
+pub const CONSUMER_AUTHZ: &str = "https://teams.live.com/api/auth/v2.0/authz/consumer";
+
 /// Chatsvc base for personal message read/write (`consumer` region).
 pub const CHATSVC_CONVERSATIONS: &str =
     "https://teams.live.com/api/chatsvc/consumer/v1/users/ME/conversations";

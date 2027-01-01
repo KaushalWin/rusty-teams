@@ -563,7 +563,7 @@ pub(crate) async fn check_personal_session(
     let Some(expected) = expected else {
         return PersonalAccountCheck::Match;
     };
-    match session.personal_sign_in().await {
+    match chatsvc::personal::direct::sign_in(session).await {
         Ok(sign_in) => session::check_personal_account(Some(expected), &sign_in),
         Err(error) => {
             log.record(format!(

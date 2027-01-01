@@ -376,10 +376,7 @@ impl log::Log for DiagnosticsLog {
         if !is_enabled() {
             return false;
         }
-        if is_own_crate(target) {
-            return metadata.level() <= log::Level::Info;
-        }
-        metadata.level() <= log::Level::Warn
+        metadata.level() <= most_detailed(target)
     }
 
     fn log(&self, entry: &log::Record<'_>) {
@@ -449,6 +446,14 @@ impl Repeats {
         );
         let counted = std::mem::replace(&mut self.counting, counts);
         (counted && message.starts_with("output: ")).then_some((line, message))
+    }
+}
+
+/// Other crates write what they send and receive, tokens included, at the levels below `Warn`.
+fn most_detailed(target: &str) -> log::Level {
+    match is_own_crate(target) {
+        true => log::Level::Info,
+        false => log::Level::Warn,
     }
 }
 
@@ -731,6 +736,21 @@ mod tests {
         assert!(!current.contains(&"a".repeat(32)));
         let previous = fs::read_to_string(ring_path(&path, 1)).unwrap();
         assert!(previous.starts_with('a'));
+    }
+
+    #[test]
+    fn the_frames_and_headers_of_the_network_crates_stay_out() {
+        for target in [
+            "tungstenite::protocol",
+            "tokio_tungstenite",
+            "reqwest::connect",
+            "hyper_util::client",
+            "h2::codec",
+            "rustls::client",
+        ] {
+            assert_eq!(most_detailed(target), log::Level::Warn, "{target}");
+        }
+        assert_eq!(most_detailed("chatsvc::personal"), log::Level::Info);
     }
 
     #[test]

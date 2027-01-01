@@ -1,15 +1,18 @@
 //! Page-fetch transport for personal chatsvc/CSA on `teams.live.com`.
 //!
-//! Runs inside the Personal tab via [`session::Session::run_page_script`] (no Graph acquire
-//! gate). The page script calls consumer authz with an in-page MSAL bearer, then attaches
-//! `X-Skypetoken` for chatsvc/CSA. SkypeToken and bearers stay in the page; Rust only sees
-//! status and JSON bodies (ADR 0031).
+//! Requests go out from Rust while [`super::direct`] holds tokens of the account (ADR 0151).
+//! Otherwise they run inside the Personal tab via [`session::Session::run_page_script`] (no Graph
+//! acquire gate). The page script calls consumer authz with an in-page MSAL bearer, then attaches
+//! `X-Skypetoken` for chatsvc/CSA (ADR 0031).
 
 use std::sync::LazyLock;
+use std::time::Duration;
 
+use serde_json::{Value, json};
 use session::trusted_url::{HostRule, trusted_https_url};
 use session::{ApiResponse, App, Request, Session};
 
+use super::direct;
 use crate::error::{Error, Result};
 use crate::messages::MessageTransport;
 use crate::pins::transport::{skype_fetch_answer, skype_fetch_args};
@@ -28,7 +31,51 @@ const PERSONAL_FETCH_HOSTS: &[HostRule] = &[
 pub(crate) static PERSONAL_COOKIE_FETCH: LazyLock<String> = LazyLock::new(|| {
     include_str!("../../assets/personal_cookie_fetch.js")
         .replace("__TOKEN_CACHE__", &session::TOKEN_CACHE_SCRIPT)
+        .replace("__SIGN_IN__", "null")
 });
+
+/// The same script when it is asked for a grant: it names the signed-in account as well.
+static PERSONAL_GRANT: LazyLock<String> = LazyLock::new(|| {
+    include_str!("../../assets/personal_cookie_fetch.js")
+        .replace("__SIGN_IN__", &session::PERSONAL_SIGN_IN_EXPRESSION)
+        .replace("__TOKEN_CACHE__", &session::TOKEN_CACHE_SCRIPT)
+});
+
+/// Runs the page script with `args`, for the account whose tokens Rust holds if it holds any.
+pub(super) async fn run_in_page(
+    session: &Session,
+    args: &Value,
+    extra: Duration,
+    has_write: bool,
+) -> Result<ApiResponse> {
+    let mut args = args.clone();
+    let home = direct::home(session);
+    if let Some(home) = &home {
+        args["home"] = Value::String(home.clone());
+    }
+    let answer = session
+        .run_page_script_allowing(
+            App::Personal,
+            &PERSONAL_COOKIE_FETCH,
+            &args,
+            extra,
+            has_write,
+        )
+        .await?;
+    if answer["accountChanged"] == true {
+        direct::forget(session);
+    }
+    Ok(skype_fetch_answer(answer))
+}
+
+/// Asks the page for access tokens. `refresh` replaces the ones it has.
+pub(super) async fn grant_from_page(session: &Session, refresh: bool) -> Result<ApiResponse> {
+    let args = json!({"grant": {"refresh": refresh}});
+    let answer = session
+        .run_page_script(App::Personal, &PERSONAL_GRANT, &args, false)
+        .await?;
+    Ok(skype_fetch_answer(answer))
+}
 
 pub(crate) fn is_allowed_personal_fetch_url(url: &str) -> bool {
     session::trusted_url::may_carry_credentials(url)
@@ -55,16 +102,16 @@ impl MessageTransport for PersonalCookieTransport {
                 request.url
             )));
         }
-        let answer = self
-            .session
-            .run_page_script(
-                App::Personal,
-                &PERSONAL_COOKIE_FETCH,
-                &skype_fetch_args(&request),
-                request.method != session::Method::Get,
-            )
-            .await?;
-        Ok(skype_fetch_answer(answer))
+        if let Some(answer) = direct::send(&self.session, &request).await? {
+            return Ok(answer);
+        }
+        run_in_page(
+            &self.session,
+            &skype_fetch_args(&request),
+            Duration::ZERO,
+            request.method != session::Method::Get,
+        )
+        .await
     }
 }
 
@@ -76,8 +123,6 @@ impl MessageTransport for &PersonalCookieTransport {
 
 #[cfg(test)]
 mod tests {
-    use serde_json::json;
-
     use super::*;
 
     #[test]
@@ -254,6 +299,97 @@ mod tests {
             ),
             json!([404, 404, at("global"), at("global")])
         );
+    }
+
+    /// Runs the grant script, or the plain one, in a page whose active account is `user.tenant`.
+    fn in_page(script: &str, args: &Value, middle_seconds: i64, renewal: &str) -> Value {
+        let script = format!(
+            r#"{page}
+            const now = Date.now() / 1000;
+            const token = (secret, home, host, seconds) => [secret, {{credentialType: 'AccessToken', tokenType: 'Bearer', secret,
+              homeAccountId: home, expiresOn: String(now + seconds), target: `https://${{host}}/.default`}}];
+            const refresh = (secret, home) => [secret, {{credentialType: 'RefreshToken', secret, clientId: 'client',
+              homeAccountId: home, expiresOn: String(now + 3600)}}];
+            const asked = [];
+            global.fetch = async (url, init) => {{
+              asked.push(url);
+              if (url.includes('/authz/')) return new Response(JSON.stringify({{skypeToken: {{skypetoken: 'skype', expiresIn: 3600}}}}));
+              return {renewal};
+            }};
+            const args = {args};
+            const run = async () => {{ {script} }};
+            sealedPage([token('auth', 'user.tenant', 'auth.fl.teams.microsoft.com', 7200),
+                token('foreign', 'other.tenant', 'mtsvc.fl.teams.microsoft.com', 9000),
+                token('old', 'user.tenant', 'mtsvc.fl.teams.microsoft.com', {middle_seconds}),
+                refresh('mine', 'user.tenant'),
+                ['account', {{homeAccountId: 'user.tenant', username: 'me@example.com'}}],
+                ['x.active-account-filters', {{homeAccountId: 'user.tenant'}}]])
+              .then(run)
+              .then((answer) => {{
+                for (const token of [answer.body?.auth, answer.body?.middle]) {{
+                  if (token) token.until = Math.round((token.until - now * 1000) / 1000);
+                }}
+                process.stdout.write(JSON.stringify([answer, asked]));
+              }});"#,
+            page = include_str!("../../../session/tests/sealed_page.js"),
+        );
+        // The script is longer than a Windows command line can be.
+        let mut node = std::process::Command::new("node")
+            .arg("-")
+            .stdin(std::process::Stdio::piped())
+            .stdout(std::process::Stdio::piped())
+            .stderr(std::process::Stdio::piped())
+            .spawn()
+            .expect("node runs the Teams Free page script");
+        std::io::Write::write_all(&mut node.stdin.take().unwrap(), script.as_bytes()).unwrap();
+        let output = node.wait_with_output().unwrap();
+        serde_json::from_slice(&output.stdout)
+            .unwrap_or_else(|_| panic!("{}", String::from_utf8_lossy(&output.stderr)))
+    }
+
+    #[test]
+    fn a_grant_has_the_access_tokens_of_the_active_account_only() {
+        let args = json!({"grant": {"refresh": false}});
+        let grant = |middle: Value| {
+            json!({
+                "home": "user.tenant",
+                "signIn": {"ready": true, "account": "me@example.com"},
+                "auth": {"token": "auth", "until": 7200},
+                "middle": middle,
+            })
+        };
+        let seen = in_page(&PERSONAL_GRANT, &args, 3600, "new Response('{}')");
+        let held = grant(json!({"token": "old", "until": 3600}));
+        assert_eq!(seen, json!([{"status": 200, "body": held}, []]));
+        // One that ends soon is renewed, and stays when the renewal is refused.
+        let renewed = "new Response(JSON.stringify({access_token: 'new', expires_in: 5000}))";
+        let renewal_url = "https://login.microsoftonline.com/tenant/oauth2/v2.0/token";
+        let seen = in_page(&PERSONAL_GRANT, &args, 300, renewed);
+        assert_eq!(seen[0]["body"]["middle"]["token"], "new");
+        assert_eq!(seen[1], json!([renewal_url]));
+        let seen = in_page(
+            &PERSONAL_GRANT,
+            &args,
+            300,
+            "new Response('{}', {status: 400})",
+        );
+        let held = grant(json!({"token": "old", "until": 300}));
+        assert_eq!(seen, json!([{"status": 200, "body": held}, [renewal_url]]));
+        // No refresh token leaves the page.
+        assert!(!seen.to_string().contains("mine"));
+    }
+
+    #[test]
+    fn a_page_of_another_account_sends_nothing_for_this_one() {
+        let request = |home: &str| {
+            let mut args = skype_fetch_args(&Request::get("https://teams.live.com/api/csa/x"));
+            args["home"] = json!(home);
+            in_page(&PERSONAL_COOKIE_FETCH, &args, 3600, "new Response('{}')")
+        };
+        let seen = request("other.tenant");
+        assert_eq!(seen[0]["accountChanged"], true);
+        assert_eq!((&seen[0]["status"], &seen[1]), (&json!(0), &json!([])));
+        assert_eq!(request("user.tenant")[0]["status"], 200);
     }
 
     #[test]

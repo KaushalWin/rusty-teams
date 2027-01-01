@@ -11,7 +11,7 @@ use crate::app::App;
 use crate::error::{Error, Result};
 use crate::events::{CallReason, TabControl};
 use crate::extensions::Extensions;
-use crate::native::NativeHttp;
+use crate::native::{DirectAnswer, NativeHttp};
 use crate::personal_account::OS_SSO_TOOK_PERSONAL_ACCOUNT;
 use crate::request::{ApiResponse, Method, Outcome, Request, WireRequest, WireResult};
 use crate::scope::Scope;
@@ -58,6 +58,8 @@ pub struct SessionConfig {
     pub default_retry_wait: Duration,
     pub unauthorized_reload_wait: Duration,
     pub native_http: bool,
+    /// Lets [`Session::send_direct`] send requests whose caller attaches the credentials itself.
+    pub direct_http: bool,
     /// Which Teams surfaces this session attaches to.
     pub apps: &'static [App],
 }
@@ -76,6 +78,7 @@ impl Default for SessionConfig {
             default_retry_wait: Duration::from_secs(2),
             unauthorized_reload_wait: Duration::from_secs(5),
             native_http: false,
+            direct_http: false,
             apps: &App::ALL,
         }
     }
@@ -91,10 +94,12 @@ impl SessionConfig {
         }
     }
 
-    /// Personal Teams Free: page-fetch only, `teams.live.com` tab (ADR 0031).
+    /// Personal Teams Free: `teams.live.com` tab (ADR 0031). The session holds no tokens for it; the
+    /// personal protocol brings its own to [`Session::send_direct`] unless TEAMS_PAGE_FETCH is set.
     pub fn for_personal() -> Self {
         SessionConfig {
             native_http: false,
+            direct_http: std::env::var_os("TEAMS_PAGE_FETCH").is_none(),
             apps: &App::PERSONAL,
             ..SessionConfig::default()
         }
@@ -163,6 +168,7 @@ pub struct Session {
     /// Scope -> lock held by the one caller that reloads and waits for its token.
     token_waits: Arc<std::sync::Mutex<HashMap<String, Arc<Mutex<()>>>>>,
     native: Option<Arc<NativeHttp>>,
+    direct: Option<Arc<NativeHttp>>,
     cache_id: u64,
     cache_epoch: Arc<AtomicU64>,
     tenant: Option<Arc<str>>,
@@ -195,6 +201,10 @@ impl Session {
         transport.check().await?;
         Ok(Session {
             native: native_http(&config),
+            direct: config
+                .direct_http
+                .then(|| new_native_http(&config))
+                .flatten(),
             cache_id: next_cache_id(),
             cache_epoch: Arc::new(AtomicU64::new(0)),
             tenant: None,
@@ -215,6 +225,8 @@ impl Session {
     /// Stops further page work through this session and its clones after a personal account mismatch.
     pub fn revoke(&self) {
         self.revoked.store(true, Ordering::SeqCst);
+        // Tokens of the withdrawn account are kept there.
+        self.extensions.clear();
     }
 
     pub fn is_revoked(&self) -> bool {
@@ -771,6 +783,25 @@ impl Session {
             cancellation.done();
         }
         Ok(results.into_iter().flatten().collect())
+    }
+
+    /// Whether [`Session::send_direct`] can send at all.
+    pub fn sends_direct(&self) -> bool {
+        self.direct.is_some()
+    }
+
+    /// Sends a request from Rust with exactly the headers the caller attached, which a redirect
+    /// takes along on the same origin only. Never repeats it. The page may send the request only
+    /// after [`DirectAnswer::PageMaySend`]: a write that may have arrived is always `Answered`.
+    pub async fn send_direct(&self, request: &Request) -> Result<DirectAnswer> {
+        self.ensure_live()?;
+        let Some(direct) = &self.direct else {
+            return Ok(DirectAnswer::PageMaySend);
+        };
+        if !request.url.starts_with("https://") || direct.is_down(&request.url) {
+            return Ok(DirectAnswer::PageMaySend);
+        }
+        Ok(direct.send_as_is(request).await)
     }
 
     /// An access token for `scope` from `app`'s tab. With native requests on, it is held in Rust
@@ -1451,9 +1482,12 @@ fn refused_ambiguous_placeholder() -> ApiResponse {
 fn native_http(config: &SessionConfig) -> Option<Arc<NativeHttp>> {
     config
         .native_http
-        .then(|| NativeHttp::new(config.evaluate_timeout, MAX_DOWNLOAD_BYTES))
+        .then(|| new_native_http(config))
         .flatten()
-        .map(Arc::new)
+}
+
+fn new_native_http(config: &SessionConfig) -> Option<Arc<NativeHttp>> {
+    NativeHttp::new(config.evaluate_timeout, MAX_DOWNLOAD_BYTES).map(Arc::new)
 }
 
 /// The first error, unless a later one is a refusal: that decides what the app does next.

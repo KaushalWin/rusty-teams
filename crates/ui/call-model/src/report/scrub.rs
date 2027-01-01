@@ -590,6 +590,27 @@ meeting id 12345678-aaaa-bbbb-cccc-1234567890ab at 12:30:45.";
         );
     }
 
+    /// The access tokens of a personal account are no JWT, its Skype token is one.
+    #[test]
+    fn the_tokens_of_a_personal_account_are_removed() {
+        let opaque = format!("EwB{}==", "aB3+/x9Z".repeat(12));
+        let skype = format!("eyJhbGciOiJSUzI1NiJ9.{}.c2ln-_", "eyJza3lwZWlkIjoiYSJ9");
+        let mut scrubber = scrubber();
+        for token in [&opaque, &skype] {
+            for line in [
+                format!("Authorization: Bearer {token}"),
+                format!(r#"headers: [("X-Skypetoken", "{token}")]"#),
+                format!(r#"{{"auth": {{"token": "{token}", "until": 1}}}}"#),
+                format!("unexpected answer {token} of the page"),
+            ] {
+                let scrubbed = scrubber.scrub(&line);
+                for part in token.split(['.', '+', '/']).filter(|part| part.len() > 5) {
+                    assert!(!scrubbed.contains(part), "{part} in: {scrubbed}");
+                }
+            }
+        }
+    }
+
     #[test]
     fn json_and_quoted_credentials_are_redacted_without_swallowing_siblings() {
         let mut scrubber = scrubber();

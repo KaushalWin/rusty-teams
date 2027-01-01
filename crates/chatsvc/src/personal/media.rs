@@ -6,9 +6,9 @@ use std::time::Duration;
 use base64::Engine as _;
 use base64::engine::general_purpose::STANDARD;
 use serde_json::{Value, json};
-use session::{App, Session};
+use session::{Request, Session};
 
-use super::cookie_fetch::PERSONAL_COOKIE_FETCH;
+use super::cookie_fetch::{PersonalCookieTransport, run_in_page};
 use super::presence::mri_for_user_id;
 use super::protocol::{PersonalOperation, PersonalProtocol};
 use crate::ams::{
@@ -20,8 +20,7 @@ use crate::links::{
     LinkImage, fetch_image_view, hosted_content_image_url, is_ams_object_url, is_link_image_url,
     trusted_ams_image_url,
 };
-use crate::messages::ensure_success;
-use crate::pins::transport::skype_fetch_answer;
+use crate::messages::{MessageTransport, ensure_success};
 
 const PROFILE_PICTURE_BASE: &str = "https://teams.live.com/api/mt/beta/users/";
 /// Extra allowance for personal file downloads over the default page-script timeout.
@@ -181,15 +180,8 @@ async fn profile_image_uri(session: &Session, mri: &str) -> Result<Option<String
 }
 
 async fn profile_body(session: &Session, mri: &str) -> Result<Option<Value>> {
-    let args = json!({
-        "url": format!("{}/", user_url(mri)),
-        "method": "GET",
-        "headers": {},
-    });
-    let answer = session
-        .run_page_script(App::Personal, &PERSONAL_COOKIE_FETCH, &args, false)
-        .await?;
-    let answer = skype_fetch_answer(answer);
+    let request = Request::get(format!("{}/", user_url(mri)));
+    let answer = PersonalCookieTransport::new(session).send(request).await?;
     if matches!(answer.status, 400 | 404) {
         return Ok(None);
     }
@@ -234,10 +226,7 @@ async fn download_avatar_mri(
         "authMode": "cookie",
     });
     fetch_image_view(&target, || async {
-        let answer = session
-            .run_page_script(App::Personal, &PERSONAL_COOKIE_FETCH, &args, false)
-            .await?;
-        Ok(skype_fetch_answer(answer))
+        run_in_page(session, &args, Duration::ZERO, false).await
     })
     .await
 }
@@ -257,10 +246,7 @@ pub async fn download_image(session: &Session, url: &str) -> Result<LinkImage> {
             "authMode": "skype_token",
         });
         return fetch_image_view(&target, || async {
-            let answer = session
-                .run_page_script(App::Personal, &PERSONAL_COOKIE_FETCH, &args, false)
-                .await?;
-            Ok(skype_fetch_answer(answer))
+            run_in_page(session, &args, Duration::ZERO, false).await
         })
         .await;
     }
@@ -275,17 +261,8 @@ pub async fn download_image(session: &Session, url: &str) -> Result<LinkImage> {
             "timeoutMs": FILE_DOWNLOAD_ALLOWANCE.as_millis().saturating_sub(5_000),
         });
         return fetch_image_view(&target, || async {
-            let answer = session
-                .with_independent_page_queue()
-                .run_page_script_allowing(
-                    App::Personal,
-                    &PERSONAL_COOKIE_FETCH,
-                    &args,
-                    FILE_DOWNLOAD_ALLOWANCE,
-                    false,
-                )
-                .await?;
-            Ok(skype_fetch_answer(answer))
+            let session = session.with_independent_page_queue();
+            run_in_page(&session, &args, FILE_DOWNLOAD_ALLOWANCE, false).await
         })
         .await;
     }
@@ -400,17 +377,8 @@ pub async fn download_file(session: &Session, url: &str) -> Result<Vec<u8>> {
             "personal account file download is only supported for Teams/AMS or OneDrive download.aspx file links".into(),
         ));
     };
-    let answer = session
-        .with_independent_page_queue()
-        .run_page_script_allowing(
-            App::Personal,
-            &PERSONAL_COOKIE_FETCH,
-            &args,
-            FILE_DOWNLOAD_ALLOWANCE,
-            false,
-        )
-        .await?;
-    let answer = skype_fetch_answer(answer);
+    let session = session.with_independent_page_queue();
+    let answer = run_in_page(&session, &args, FILE_DOWNLOAD_ALLOWANCE, false).await?;
     ensure_success(&answer)?;
     decode_file_bytes(&answer.body)
 }
@@ -502,17 +470,8 @@ async fn upload(
         "timeoutMs": (Duration::from_secs(55) + upload_allowance(bytes)).as_millis() as u64,
     });
     // A large upload can take minutes; on the shared queue it would hold up sync.
-    let answer = session
-        .with_independent_page_queue()
-        .run_page_script_allowing(
-            App::Personal,
-            &PERSONAL_COOKIE_FETCH,
-            &args,
-            upload_allowance(bytes),
-            true,
-        )
-        .await?;
-    let answer = skype_fetch_answer(answer);
+    let session = session.with_independent_page_queue();
+    let answer = run_in_page(&session, &args, upload_allowance(bytes), true).await?;
     ensure_success(&answer)?;
     uploaded(kind, &answer.body)
 }
@@ -538,6 +497,8 @@ fn uploaded(kind: UploadKind, body: &Value) -> Result<AmsImage> {
 #[cfg(test)]
 mod tests {
     use super::*;
+    use crate::personal::PERSONAL_COOKIE_FETCH;
+    use session::App;
 
     #[test]
     fn display_name_of_checks_pointers_and_trims() {
