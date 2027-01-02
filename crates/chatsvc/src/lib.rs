@@ -52,6 +52,7 @@ mod mask;
 pub mod members;
 pub mod message_extensions;
 pub mod message_reminders;
+pub mod message_report;
 pub mod messages;
 pub mod messaging_policy;
 pub mod name_details;
@@ -85,6 +86,7 @@ pub mod tenants;
 #[cfg(test)]
 mod test_log;
 pub mod thread_activity;
+pub mod thread_read;
 pub mod transcript_settings;
 pub mod transcripts;
 pub mod translate;
@@ -173,8 +175,8 @@ pub use links::{
 };
 pub use mask::mask_conversation_id;
 pub use members::{
-    HistoryShare, INVALID_TOPIC_CHARACTER, MAX_HISTORY_DAYS, MAX_TOPIC_LENGTH, ThreadMembers,
-    TopicProblem, topic_problem,
+    HistoryShare, INVALID_TOPIC_CHARACTER, MAX_HISTORY_DAYS, MAX_TOPIC_LENGTH, ModeratorUpdate,
+    ThreadMembers, TopicProblem, channel_moderator_request, topic_problem,
 };
 pub use message_reminders::{MessageReminder, ReminderChange};
 pub use messages::{
@@ -236,6 +238,7 @@ pub use team_settings::{
 };
 pub use tenants::{Tenant, home_is_ambiguous, list_tenants, settle_home};
 pub use thread_activity::{ThreadActivity, ThreadActivityKind};
+pub use thread_read::ThreadReadMark;
 pub use transcript_settings::{
     TranscriptMeetingSettings, TranscriptSettingsClient, parse_transcript_meeting_settings,
 };

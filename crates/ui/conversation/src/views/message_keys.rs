@@ -3,9 +3,12 @@
 use std::rc::Rc;
 
 use app_ui_kit::key_stops::{StopArea, with_key_stops};
+use app_ui_kit::list_cursor::opens_a_menu;
 use gpui_kit::base::actions::Confirm;
 use gpui_kit::prelude::FluentBuilder as _;
 use gpui_kit::*;
+
+use super::message_row::OpenMessageContext;
 
 pub const MESSAGE_RING_TAG: &str = "conversation/message-with-keys";
 
@@ -27,6 +30,8 @@ pub struct InsideKeys {
     /// Has the keyboard after a click.
     pub page: FocusHandle,
     pub leave: Leave,
+    /// The menu of the message, for a control without a menu of its own.
+    pub open_menu: Option<OpenMessageContext>,
 }
 
 impl MessageKeys {
@@ -105,7 +110,7 @@ impl MessageParts {
 
     /// Gives the first control the keyboard, and says whether there is one.
     pub fn focus_first(&self, window: &mut Window, cx: &mut App) -> bool {
-        (0..self.0.len()).any(|part| self.focus_first_of(part, window, cx).is_some())
+        (self.0.iter()).any(|(part, _)| focus_first_in(part, window, cx).is_some())
     }
 
     /// Goes round in the parts. What lies between them, such as a field in a reply, is no stop.
@@ -114,63 +119,82 @@ impl MessageParts {
         else {
             return;
         };
-        match towards {
-            Towards::Next => window.focus_next(cx),
-            Towards::Previous => window.focus_prev(cx),
-        }
+        towards.step(window, cx);
         if self.has_keyboard(window, cx) {
             return;
         }
         let count = self.0.len();
-        let has_control = (1..=count).any(|distance| match towards {
-            Towards::Next => {
-                let part = (here + distance) % count;
-                self.focus_first_of(part, window, cx).is_some()
-            }
-            Towards::Previous => {
-                let part = (here + count - distance) % count;
-                self.focus_last_of(part, window, cx)
-            }
+        let has_control = (1..=count).any(|distance| {
+            let part = match towards {
+                Towards::Next => here + distance,
+                Towards::Previous => here + count - distance,
+            };
+            towards.enter(&self.0[part % count].0, window, cx)
         });
         if !has_control {
             window.focus(&before, cx);
         }
     }
+}
 
-    fn focus_first_of(
-        &self,
-        part: usize,
-        window: &mut Window,
-        cx: &mut App,
-    ) -> Option<FocusHandle> {
-        let (part, _) = &self.0[part];
-        window.focus(part, cx);
+/// Gives the first control in `part` the keyboard, if there is one.
+fn focus_first_in(part: &FocusHandle, window: &mut Window, cx: &mut App) -> Option<FocusHandle> {
+    window.focus(part, cx);
+    window.focus_next(cx);
+    (window.focused(cx)).filter(|control| control != part && part.contains(control, window))
+}
+
+/// Gives the last control in `part` the keyboard, and says whether there is one.
+fn focus_last_in(part: &FocusHandle, window: &mut Window, cx: &mut App) -> bool {
+    let Some(first) = focus_first_in(part, window, cx) else {
+        return false;
+    };
+    let mut last = first.clone();
+    loop {
         window.focus_next(cx);
-        (window.focused(cx)).filter(|control| control != part && part.contains(control, window))
-    }
-
-    fn focus_last_of(&self, part: usize, window: &mut Window, cx: &mut App) -> bool {
-        let Some(first) = self.focus_first_of(part, window, cx) else {
-            return false;
-        };
-        let (part, _) = &self.0[part];
-        let mut last = first.clone();
-        loop {
-            window.focus_next(cx);
-            match window.focused(cx) {
-                Some(next) if next != first && part.contains(&next, window) => last = next,
-                _ => break,
-            }
+        match window.focused(cx) {
+            Some(next) if next != first && part.contains(&next, window) => last = next,
+            _ => break,
         }
-        window.focus(&last, cx);
-        true
     }
+    window.focus(&last, cx);
+    true
 }
 
 #[derive(Clone, Copy)]
-enum Towards {
+pub(super) enum Towards {
     Next,
     Previous,
+}
+
+impl Towards {
+    pub(super) fn step(self, window: &mut Window, cx: &mut App) {
+        match self {
+            Towards::Next => window.focus_next(cx),
+            Towards::Previous => window.focus_prev(cx),
+        }
+    }
+
+    /// The control of `part` that comes first in this direction. Says whether there is one.
+    pub(super) fn enter(self, part: &FocusHandle, window: &mut Window, cx: &mut App) -> bool {
+        match self {
+            Towards::Next => focus_first_in(part, window, cx).is_some(),
+            Towards::Previous => focus_last_in(part, window, cx),
+        }
+    }
+}
+
+/// `go_on` runs instead of what the Tab key does in the rest of the window.
+pub(super) fn on_tab<E: InteractiveElement>(
+    element: E,
+    go_on: impl Fn(Towards, &mut Window, &mut App) + 'static,
+) -> E {
+    let go_on = Rc::new(go_on);
+    let go_back = go_on.clone();
+    element
+        .key_context(KEY_CONTEXT)
+        .on_action(move |_: &NextStop, window, cx| go_on(Towards::Next, window, cx))
+        .on_action(move |_: &PreviousStop, window, cx| go_back(Towards::Previous, window, cx))
 }
 
 /// What is drawn below a message or its replies, where the Tab key goes from the message.
@@ -193,16 +217,20 @@ fn part_with_keys(inside: Option<InsideKeys>, part: Part, content: impl IntoElem
     let Some(inside) = inside else {
         return holder.into_any_element();
     };
-    let InsideKeys { parts, page, leave } = inside;
+    let InsideKeys {
+        parts,
+        page,
+        leave,
+        open_menu,
+    } = inside;
     let (focus, area) = parts.0[part as usize].clone();
-    let back = parts.clone();
+    let holder = on_tab(holder, move |towards, window, cx| {
+        parts.go_on(towards, window, cx)
+    });
     holder
         .relative()
         .track_focus(&focus)
-        .key_context(KEY_CONTEXT)
-        .on_action(move |_: &NextStop, window, cx| parts.go_on(Towards::Next, window, cx))
-        .on_action(move |_: &PreviousStop, window, cx| back.go_on(Towards::Previous, window, cx))
-        .child(area.ring())
+        .child(area.clone().ring())
         // The Enter that came in here opens no menu while it is held.
         .capture_action(|_: &Confirm, window, cx| {
             if window.key_is_held() {
@@ -219,6 +247,13 @@ fn part_with_keys(inside: Option<InsideKeys>, part: Part, content: impl IntoElem
             if event.keystroke.key == "escape" && !event.keystroke.modifiers.modified() {
                 cx.stop_propagation();
                 leave(window, cx);
+            }
+            if opens_a_menu(&event.keystroke)
+                && !window.key_is_held()
+                && let (Some(open_menu), Some(control)) = (&open_menu, area.drawn_stop())
+            {
+                cx.stop_propagation();
+                open_menu(control.center(), window, cx);
             }
         })
         .into_any_element()

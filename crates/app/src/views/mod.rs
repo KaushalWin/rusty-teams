@@ -28,6 +28,8 @@ mod channel_archive_tests;
 #[cfg(test)]
 mod channel_email_tests;
 #[cfg(test)]
+mod channel_moderators_tests;
+#[cfg(test)]
 mod channel_share_tests;
 #[cfg(test)]
 mod chat_apps_tests;
@@ -57,6 +59,8 @@ mod downloads_speech_tests;
 mod find_speech_tests;
 #[cfg(test)]
 mod form_speech_tests;
+#[cfg(test)]
+mod group_picture_tests;
 #[cfg(test)]
 mod held_enter_tests;
 pub mod join_team_page;
@@ -143,7 +147,7 @@ pub(crate) use app_call::views::{
     call_banner, call_health, call_mic_meter, call_share_prompt, call_speaker, call_transcript,
     call_view, call_window, presenter_mode, share_camera, share_panel,
 };
-pub(crate) use app_call::views::{call_pop_out, calls_page};
+pub(crate) use app_call::views::{call_breakout, call_pop_out, calls_page};
 pub(crate) use app_cards::views::dialog_overlay;
 pub(crate) use app_composer::views::composer;
 pub(crate) use app_conversation::views::{

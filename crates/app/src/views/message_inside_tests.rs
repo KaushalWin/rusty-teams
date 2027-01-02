@@ -1,16 +1,18 @@
 //! Enter goes into a message, to what can be pressed there, and Escape comes back.
 
+use app_conversation::views::call_controls::HEADER_CALL_TAG;
 use app_conversation::views::conversation::TIMELINE_TAG;
+use app_conversation::views::message_keys::MESSAGE_RING_TAG;
 use gpui_kit::component::Root;
 use gpui_kit::{
-    Entity, KeyDownEvent, KeyUpEvent, Keystroke, Modifiers, TestAppContext, VisualTestContext,
-    point, px, size,
+    Entity, KeyDownEvent, KeyUpEvent, Keystroke, Modifiers, MouseButton, Pixels, Point,
+    ScrollDelta, ScrollWheelEvent, TestAppContext, VisualTestContext, point, px, size,
 };
 use serde_json::{Value, json};
 use teams_core::CoreEvent;
 
 use super::calls_page_key_tests::{focused_name, press_key};
-use super::chat_list_menu_key_tests::{menu, pick};
+use super::chat_list_menu_key_tests::{menu, menu_of_key, pick};
 use super::chat_list_speech_tests::{change, nodes};
 use super::message_key_tests::{MESSAGES, POSTS, RELEASE, message, messages_of, press, scroll};
 use super::shell::AppShell;
@@ -22,6 +24,7 @@ use crate::views::composer::COMPOSER_INPUT_TAG;
 
 const THREAD_CHAT: &str = "demo-chat-atlas";
 const CARD_MESSAGE: (&str, &str) = (RELEASE, "m5b");
+const REACTIONS_TAG: &str = "message-context-menu/reactions";
 const PICTURE_MESSAGE: &str = "m2b";
 const MEETING: &str = "demo-chat-meeting-standup";
 
@@ -80,6 +83,24 @@ fn enter(visual: &mut VisualTestContext, words: &str) -> String {
     panic!("no message {words}");
 }
 
+/// A frame in which only something else changed: the window doesn't know the control in it.
+fn draw_from_the_cache(visual: &mut VisualTestContext) {
+    visual.update(|window, cx| {
+        window.draw(cx).clear(cx);
+        assert_eq!(window.focused_bounds(), None);
+    });
+}
+
+fn go_to_control(visual: &mut VisualTestContext, name: &str) {
+    for _ in 0..30 {
+        if focused_name(visual).starts_with(name) {
+            return;
+        }
+        press(visual, "tab");
+    }
+    panic!("no control {name}");
+}
+
 /// Goes into the message with these words, whose first controls have these names.
 fn enter_controls(visual: &mut VisualTestContext, words: &str, expected: &[&str]) {
     press(visual, "escape");
@@ -101,6 +122,35 @@ fn take_lost_keyboard_as_the_main_window(visual: &mut VisualTestContext) {
                 .detach();
         });
     });
+}
+
+fn press_mouse(visual: &mut VisualTestContext, place: Point<Pixels>, button: MouseButton) {
+    visual.simulate_mouse_down(place, button, Modifiers::default());
+    visual.simulate_mouse_up(place, button, Modifiers::default());
+    collect(visual, None);
+}
+
+fn scroll_beside_the_menu(visual: &mut VisualTestContext, by: f32) {
+    let messages = visual.debug_bounds(TIMELINE_TAG).unwrap();
+    visual.simulate_event(ScrollWheelEvent {
+        position: messages.origin + point(px(10.), px(100.)),
+        delta: ScrollDelta::Pixels(point(px(0.), px(by))),
+        ..Default::default()
+    });
+    collect(visual, None);
+}
+
+fn hold_enter(visual: &mut VisualTestContext) {
+    let keystroke = Keystroke::parse("enter").unwrap();
+    press(visual, "enter");
+    for _ in 0..3 {
+        visual.simulate_event(KeyDownEvent {
+            keystroke: keystroke.clone(),
+            is_held: true,
+            prefer_character_input: false,
+        });
+    }
+    visual.simulate_event(KeyUpEvent { keystroke });
 }
 
 fn release_chat(cx: &mut TestAppContext, height: f32) -> VisualTestContext {
@@ -377,16 +427,7 @@ fn a_held_enter_presses_nothing(cx: &mut TestAppContext) {
         let before = controls(&mut visual);
         press(&mut visual, "tab");
         press(&mut visual, "escape");
-        let keystroke = Keystroke::parse("enter").unwrap();
-        press(&mut visual, "enter");
-        for _ in 0..3 {
-            visual.simulate_event(KeyDownEvent {
-                keystroke: keystroke.clone(),
-                is_held: true,
-                prefer_character_input: false,
-            });
-        }
-        visual.simulate_event(KeyUpEvent { keystroke });
+        hold_enter(&mut visual);
         assert_eq!(visual.opened_url(), None, "{words}");
         assert_eq!(menu(&mut visual), Vec::<String>::new(), "{words}");
         assert_eq!(controls(&mut visual), before, "{words}");
@@ -426,16 +467,19 @@ fn another_tab_leaves_the_keyboard_on_the_page(cx: &mut TestAppContext) {
         let meeting = Selection::Chat(MEETING.into());
         let (mut visual, _) = messages_of(cx, meeting, 700.);
         take_lost_keyboard_as_the_main_window(&mut visual);
-        enter(&mut visual, "Meeting ended");
+        let ended = enter(&mut visual, "Meeting ended");
         press(&mut visual, "tab");
         assert_eq!(focused_name(&mut visual), "View recap");
         match opens_recap {
             true => press_key(&mut visual, "enter"),
             false => press(&mut visual, "alt-2"),
         }
-        assert!(nodes(&mut visual, "ListItem", "Wednesday").is_empty());
+        assert!(nodes(&mut visual, "ListItem", &ended).is_empty());
         press(&mut visual, "alt-1");
-        assert!(!nodes(&mut visual, "ListItem", "Wednesday").is_empty());
+        assert!(
+            !nodes(&mut visual, "ListItem", &ended).is_empty(),
+            "{ended}"
+        );
     }
 }
 
@@ -635,13 +679,207 @@ fn an_open_thread_does_not_disturb_the_tab_key_in_the_chat(cx: &mut TestAppConte
 }
 
 #[gpui_kit::test]
-fn the_emoji_picker_of_the_message_menu_is_reached(cx: &mut TestAppContext) {
+fn the_tab_key_goes_from_the_message_menu_to_its_reactions(cx: &mut TestAppContext) {
     let _english = locale_test_lock();
     let mut visual = release_chat(cx, 700.);
+    take_lost_keyboard_as_the_main_window(&mut visual);
+    let name = message(&mut visual);
+    visual.simulate_keystrokes("menu");
+    collect(&mut visual, None);
+    let list = "";
+    let reactions = ["👍", "❤", "😆", "😮", "Choose an emoji", list, "👍"];
+    for reaction in reactions {
+        press(&mut visual, "tab");
+        assert_eq!(focused_name(&mut visual), reaction);
+    }
+    for reaction in reactions.iter().rev().skip(1) {
+        press(&mut visual, "shift-tab");
+        assert_eq!(focused_name(&mut visual), *reaction);
+    }
+    press(&mut visual, "escape");
+    assert!(menu(&mut visual).is_empty());
+    assert_eq!(focused_name(&mut visual), MESSAGES);
+    assert_eq!(message(&mut visual), name);
+
     visual.simulate_keystrokes("menu");
     collect(&mut visual, None);
     press(&mut visual, "tab");
-    assert_eq!(focused_name(&mut visual), "Choose an emoji");
+    press_key(&mut visual, "enter");
+    collect(&mut visual, None);
+    assert!(menu(&mut visual).is_empty());
+    assert_eq!(focused_name(&mut visual), MESSAGES);
+    assert!(message(&mut visual).contains("Freeze the branch"));
+    press(&mut visual, "enter");
+    let found = controls(&mut visual);
+    assert!(
+        found.iter().any(|name| name.starts_with("👍: 1")),
+        "{found:?}"
+    );
+}
+
+#[gpui_kit::test]
+fn the_emoji_picker_of_the_menu_gives_the_keyboard_back(cx: &mut TestAppContext) {
+    let _english = locale_test_lock();
+    let mut visual = release_chat(cx, 700.);
+    take_lost_keyboard_as_the_main_window(&mut visual);
+    let open_picker = |visual: &mut VisualTestContext| {
+        visual.simulate_keystrokes("menu");
+        collect(visual, None);
+        press(visual, "shift-tab");
+        hold_enter(visual);
+        collect(visual, None);
+        assert_eq!(focused_name(visual), "Search emoji");
+    };
+    let is_back = |visual: &mut VisualTestContext| {
+        collect(visual, None);
+        assert!(menu(visual).is_empty());
+        assert_eq!(focused_name(visual), MESSAGES);
+        assert!(message(visual).contains("Freeze the branch"));
+    };
+    open_picker(&mut visual);
+    press(&mut visual, "escape");
+    is_back(&mut visual);
+
+    open_picker(&mut visual);
+    visual.simulate_input("rocket");
+    visual.run_until_parked();
+    press_key(&mut visual, "enter");
+    is_back(&mut visual);
+    assert!(message(&mut visual).contains("🚀: 1"));
+}
+
+#[gpui_kit::test]
+fn a_mouse_press_on_a_reaction_leaves_the_keyboard_in_the_message_box(cx: &mut TestAppContext) {
+    let _english = locale_test_lock();
+    let (mut visual, app) = messages_of(cx, Selection::Chat(RELEASE.into()), 700.);
+    change(&mut visual, &app, |state, cx| {
+        state.set_actions_on_right_click(true, cx)
+    });
+    take_lost_keyboard_as_the_main_window(&mut visual);
+    let ring = visual.debug_bounds(MESSAGE_RING_TAG).expect("a message");
+    let words = ring.origin + point(px(90.), px(40.));
+    let message_box = visual.debug_bounds(COMPOSER_INPUT_TAG).expect("a field");
+    visual.simulate_click(message_box.center(), Modifiers::default());
+    let before = focused_name(&mut visual);
+    for (button, count) in [(MouseButton::Right, 0), (MouseButton::Left, 1)] {
+        press_mouse(&mut visual, words, MouseButton::Right);
+        assert!(!menu(&mut visual).is_empty());
+        let bar = visual.debug_bounds(REACTIONS_TAG).expect("reactions");
+        let first = point(bar.left() + px(18.), bar.center().y);
+        press_mouse(&mut visual, first, button);
+        assert!(menu(&mut visual).is_empty());
+        assert_eq!(focused_name(&mut visual), before);
+        let buttons = nodes(&mut visual, "Button", "");
+        let names = buttons.iter().filter_map(|node| node["label"].as_str());
+        let reacted = names.filter(|name| name.starts_with("👍: 1")).count();
+        assert_eq!(reacted, count, "{button:?}");
+    }
+}
+
+/// A press on a button beside the menu closes the menu, and the button takes no keyboard.
+#[gpui_kit::test]
+fn a_press_beside_the_menu_gives_the_keyboard_back(cx: &mut TestAppContext) {
+    let _english = locale_test_lock();
+    let mut visual = release_chat(cx, 700.);
+    take_lost_keyboard_as_the_main_window(&mut visual);
+    let button = visual
+        .debug_bounds(HEADER_CALL_TAG)
+        .expect("a button")
+        .center();
+    for key in [None, Some("tab")] {
+        visual.simulate_keystrokes("menu");
+        collect(&mut visual, None);
+        if let Some(key) = key {
+            press(&mut visual, key);
+        }
+        visual.simulate_mouse_down(button, MouseButton::Left, Modifiers::default());
+        collect(&mut visual, None);
+        assert!(menu(&mut visual).is_empty());
+        assert_eq!(focused_name(&mut visual), MESSAGES, "{key:?}");
+        visual.simulate_mouse_up(
+            point(px(2.), px(2.)),
+            MouseButton::Left,
+            Modifiers::default(),
+        );
+    }
+}
+
+/// The emoji picker reaches past the menu, and a click there is none beside it.
+#[gpui_kit::test]
+fn a_click_in_the_emoji_picker_leaves_it_the_keyboard(cx: &mut TestAppContext) {
+    let _english = locale_test_lock();
+    let mut visual = release_chat(cx, 700.);
+    take_lost_keyboard_as_the_main_window(&mut visual);
+    visual.simulate_keystrokes("menu");
+    collect(&mut visual, None);
+    press(&mut visual, "shift-tab");
+    press_key(&mut visual, "enter");
+    collect(&mut visual, None);
+    let field = visual.update(|window, _| window.focused_bounds()).unwrap();
+    let list = visual
+        .debug_bounds("message-context-menu/list")
+        .expect("a list");
+    let places = [field.left() + px(4.), field.right() - px(4.)];
+    assert!(places.iter().any(|x| *x < list.left() || *x > list.right()));
+    for x in places {
+        press_mouse(&mut visual, point(x, field.center().y), MouseButton::Left);
+        assert_eq!(focused_name(&mut visual), "Search emoji");
+    }
+}
+
+#[gpui_kit::test]
+fn the_menu_of_another_message_gives_the_keyboard_back(cx: &mut TestAppContext) {
+    let _english = locale_test_lock();
+    let (mut visual, app) = messages_of(cx, Selection::Chat(RELEASE.into()), 700.);
+    change(&mut visual, &app, |state, cx| {
+        state.set_actions_on_right_click(true, cx)
+    });
+    take_lost_keyboard_as_the_main_window(&mut visual);
+    let ring = visual.debug_bounds(MESSAGE_RING_TAG).expect("a message");
+    press(&mut visual, "up");
+    visual.simulate_keystrokes("menu");
+    collect(&mut visual, None);
+    press(&mut visual, "tab");
+    press_mouse(
+        &mut visual,
+        ring.origin + point(px(90.), px(40.)),
+        MouseButton::Right,
+    );
+    assert!(!menu(&mut visual).is_empty());
+    press(&mut visual, "escape");
+    collect(&mut visual, None);
+    assert!(menu(&mut visual).is_empty());
+    assert_eq!(focused_name(&mut visual), MESSAGES);
+}
+
+/// The menu stays open while its message is scrolled away.
+#[gpui_kit::test]
+fn the_keyboard_comes_back_to_a_message_on_the_screen(cx: &mut TestAppContext) {
+    let _english = locale_test_lock();
+    let mut visual = release_chat(cx, 700.);
+    take_lost_keyboard_as_the_main_window(&mut visual);
+    let first = message(&mut visual);
+    for distance in [300., 2000.] {
+        visual.simulate_keystrokes("menu");
+        collect(&mut visual, None);
+        press(&mut visual, "tab");
+        scroll_beside_the_menu(&mut visual, distance);
+        press(&mut visual, "escape");
+        collect(&mut visual, None);
+        assert!(menu(&mut visual).is_empty());
+        visual.simulate_keystrokes(if cfg!(target_os = "macos") {
+            "cmd-p"
+        } else {
+            "ctrl-m"
+        });
+        let view = visual.debug_bounds(TIMELINE_TAG).expect("messages");
+        let ring = visual.debug_bounds(MESSAGE_RING_TAG).expect("a message");
+        assert!(
+            ring.top() < view.bottom() && ring.bottom() > view.top(),
+            "{distance}"
+        );
+        assert_ne!(message(&mut visual), first);
+    }
 }
 
 #[gpui_kit::test]
@@ -719,4 +957,135 @@ fn a_click_in_the_message_gives_the_page_the_keyboard(cx: &mut TestAppContext) {
     visual.simulate_click(beside, Modifiers::default());
     press(&mut visual, "up");
     assert_eq!(message(&mut visual), name);
+}
+
+/// The Menu key on a control of a message opens the menu of that control, or that of the message.
+#[gpui_kit::test]
+fn the_menu_key_opens_the_menu_of_the_control(cx: &mut TestAppContext) {
+    const LINK: &[&str] = &["Copy link", "Open link"];
+    const FILE: &[&str] = &["Add a tab", "Copy link", "Download", "Open link"];
+    let _english = locale_test_lock();
+    for (words, control, entries) in [
+        ("Build 42", "pipeline", LINK),
+        ("Notes are in", "Release notes 0.2", LINK),
+        ("Checklist and rollout plan", "Release-Checklist", FILE),
+        ("Checklist and rollout plan", "Download", FILE),
+        ("Party", "Party", &["Copy image", "Download", "Share"]),
+    ] {
+        let mut visual = release_chat(cx, 700.);
+        take_lost_keyboard_as_the_main_window(&mut visual);
+        enter(&mut visual, words);
+        go_to_control(&mut visual, control);
+        for key in ["menu", "shift-f10"] {
+            let found = menu_of_key(&mut visual, key);
+            let wanted: Vec<_> = entries.iter().map(|entry| format!("{entry:?}")).collect();
+            assert_eq!(found, wanted, "{control}");
+            assert_eq!(menu_of_key(&mut visual, key), wanted, "{control} again");
+            press(&mut visual, "escape");
+            assert!(menu(&mut visual).is_empty());
+            assert!(focused_name(&mut visual).starts_with(control));
+        }
+    }
+}
+
+#[gpui_kit::test]
+fn a_control_without_a_menu_opens_that_of_the_message(cx: &mut TestAppContext) {
+    let _english = locale_test_lock();
+    for (selection, words, control) in [
+        (Selection::Chat(RELEASE.into()), "Bonjour", "Translate"),
+        (
+            Selection::Channel(POSTS.into()),
+            "Release build 42",
+            "10 replies",
+        ),
+        (
+            Selection::Channel(POSTS.into()),
+            "Release build 42",
+            "Reply in thread",
+        ),
+    ] {
+        let (mut visual, _) = messages_of(cx, selection, 700.);
+        take_lost_keyboard_as_the_main_window(&mut visual);
+        let name = enter(&mut visual, words);
+        go_to_control(&mut visual, control);
+        for goes_to_reactions in [false, true] {
+            draw_from_the_cache(&mut visual);
+            let entries = menu_of_key(&mut visual, "menu");
+            assert!(entries.contains(&"\"Reply\"".to_owned()), "{entries:?}");
+            if goes_to_reactions {
+                press(&mut visual, "tab");
+                assert_eq!(focused_name(&mut visual), "👍");
+            }
+            press(&mut visual, "escape");
+            assert!(menu(&mut visual).is_empty());
+            assert!(focused_name(&mut visual).starts_with(control));
+        }
+        press(&mut visual, "escape");
+        assert_eq!(message(&mut visual), name);
+    }
+}
+
+/// Escape closes the list first, and then goes out of the message.
+#[gpui_kit::test]
+fn the_menu_key_shows_who_reacted(cx: &mut TestAppContext) {
+    let _english = locale_test_lock();
+    let mut visual = release_chat(cx, 700.);
+    take_lost_keyboard_as_the_main_window(&mut visual);
+    enter(&mut visual, "Build 42");
+    go_to_control(&mut visual, "👍: 5");
+    let is_open = |visual: &mut VisualTestContext| {
+        collect(visual, None);
+        visual.debug_bounds("reaction-popover").is_some()
+    };
+    for key in ["menu", "menu", "menu", "escape", "menu"] {
+        let before = is_open(&mut visual);
+        press(&mut visual, key);
+        assert_ne!(is_open(&mut visual), before);
+        assert!(focused_name(&mut visual).starts_with("👍: 5"));
+    }
+    press(&mut visual, "tab");
+    assert!(!is_open(&mut visual), "the keyboard left the reaction");
+    press(&mut visual, "shift-tab");
+    press(&mut visual, "menu");
+    assert!(is_open(&mut visual));
+    let to_messages = if cfg!(target_os = "macos") {
+        "cmd-p"
+    } else {
+        "ctrl-m"
+    };
+    press(&mut visual, to_messages);
+    assert_eq!(focused_name(&mut visual), MESSAGES);
+    assert!(!is_open(&mut visual), "the keyboard left the message");
+}
+
+/// The press of the picture lies around it, and its menu on the picture itself.
+#[gpui_kit::test]
+fn a_card_picture_that_can_be_pressed_opens_its_menu(cx: &mut TestAppContext) {
+    const ADDRESS: &str = "https://example.com/plan.png";
+    let _english = locale_test_lock();
+    for is_loaded in [true, false] {
+        let (mut visual, app) = messages_of(cx, Selection::Chat(RELEASE.into()), 700.);
+        take_lost_keyboard_as_the_main_window(&mut visual);
+        if is_loaded {
+            change(&mut visual, &app, |state, _| {
+                let images = &mut state.directory.images;
+                let any = images.values().next().expect("a demo picture").clone();
+                images.insert(ADDRESS.into(), any);
+            });
+        }
+        let action = json!({"type": "Action.OpenUrl", "title": "Floor plan", "url": "https://example.com/plan"});
+        let picture = json!({"type": "Image", "url": ADDRESS, "selectAction": action});
+        let words = json!({"type": "TextBlock", "text": "Plan of the office"});
+        let card = json!({"type": "AdaptiveCard", "body": [words, picture]});
+        receive_card(&mut visual, &app, CARD_MESSAGE, card);
+        enter(&mut visual, "Plan of the office");
+        go_to_control(&mut visual, "Floor plan");
+        let entries = menu_of_key(&mut visual, "menu");
+        let has = |name: &str| entries.contains(&format!("{name:?}"));
+        assert_eq!(has("Copy image"), is_loaded, "{entries:?}");
+        assert_eq!(has("Reply"), !is_loaded, "{entries:?}");
+        press(&mut visual, "escape");
+        assert!(menu(&mut visual).is_empty());
+        assert!(focused_name(&mut visual).starts_with("Floor plan"));
+    }
 }

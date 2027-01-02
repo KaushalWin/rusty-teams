@@ -8,6 +8,7 @@ use chatsvc::copilot::{Copilot, CopilotAsk};
 use chatsvc::cross_posts::{CrossPost, CrossPosts, FailedChannels, NewCrossPost};
 use chatsvc::live_share::{LiveShare, LiveSharePlace, LiveShareRequest};
 use chatsvc::message_extensions::ExtensionAnswer;
+use chatsvc::message_report::ReportReason;
 use chatsvc::pins::{
     AppTabPage, TagChange, TagMember, TagOutcome, TagPolicy, TeamTagSettings, TeamTags,
 };
@@ -308,6 +309,15 @@ pub trait Remote {
     ) -> Result<()> {
         Err(Error::Unsupported("the rule of a message"))
     }
+    /// Goes to the administrators of the organization, and to Microsoft.
+    async fn report_message(
+        &self,
+        _target: &MessageTarget,
+        _reason: ReportReason,
+        _explanation: &str,
+    ) -> Result<()> {
+        Err(Error::Unsupported("reporting a message"))
+    }
     async fn soft_delete_message(&self, user_id: &str, target: &MessageTarget) -> Result<()>;
     async fn undo_soft_delete_message(&self, user_id: &str, target: &MessageTarget) -> Result<()>;
     /// Open an existing chat or a local draft without creating a server thread.
@@ -368,6 +378,21 @@ pub trait Remote {
         _settings: &ChannelModerationSettings,
     ) -> Result<()> {
         Err(Error::Unsupported("updating channel settings"))
+    }
+
+    async fn channel_moderator_ids(
+        &self,
+        _channel_id: &str,
+    ) -> Result<std::collections::HashSet<String>> {
+        Err(Error::Unsupported("channel moderators"))
+    }
+
+    async fn set_standard_channel_moderators(
+        &self,
+        _channel_id: &str,
+        _updates: &[chatsvc::ModeratorUpdate],
+    ) -> Result<()> {
+        Err(Error::Unsupported("updating channel moderators"))
     }
 
     async fn channel_files_folder(&self, _team_id: &str, _channel_id: &str) -> Result<DriveFolder> {
@@ -812,6 +837,21 @@ pub trait Remote {
         _followed: bool,
     ) -> Result<Option<String>> {
         Err(Error::Unsupported("following posts"))
+    }
+
+    /// The read marker of one thread of a channel (`rcmetadata` of its root).
+    async fn set_thread_read(
+        &self,
+        _channel_id: &str,
+        _root_id: &str,
+        _mark: chatsvc::ThreadReadMark,
+    ) -> Result<()> {
+        Err(Error::Unsupported("marking a thread as read"))
+    }
+
+    /// `rclch`, the channel property that Teams web writes after a reply is sent.
+    async fn set_reply_chain_horizon(&self, _channel_id: &str, _horizon: &str) -> Result<()> {
+        Err(Error::Unsupported("the reply chain horizon of a channel"))
     }
 
     async fn list_call_logs(&self) -> Result<Vec<CallLogEntry>> {
@@ -1838,6 +1878,19 @@ impl Remote for Graph {
             .await?)
     }
 
+    async fn report_message(
+        &self,
+        target: &MessageTarget,
+        reason: ReportReason,
+        explanation: &str,
+    ) -> Result<()> {
+        let conversation =
+            chatsvc_conversation(target).ok_or(Error::Unsupported("reporting a message here"))?;
+        Ok(Messages::new(self.session())
+            .report_message(&conversation, target.message_id(), reason, explanation)
+            .await?)
+    }
+
     async fn soft_delete_message(&self, user_id: &str, target: &MessageTarget) -> Result<()> {
         match chatsvc_conversation(target) {
             Some(conversation) => Ok(Messages::new(self.session())
@@ -1997,6 +2050,25 @@ impl Remote for Graph {
     ) -> Result<()> {
         Ok(ThreadMembers::new(self.session())
             .set_channel_settings(channel_id, settings)
+            .await?)
+    }
+
+    async fn channel_moderator_ids(
+        &self,
+        channel_id: &str,
+    ) -> Result<std::collections::HashSet<String>> {
+        Ok(chatsvc::ChatListing::new(self.session())
+            .channel_moderator_ids(channel_id)
+            .await?)
+    }
+
+    async fn set_standard_channel_moderators(
+        &self,
+        channel_id: &str,
+        updates: &[chatsvc::ModeratorUpdate],
+    ) -> Result<()> {
+        Ok(ThreadMembers::new(self.session())
+            .set_channel_moderators(channel_id, updates)
             .await?)
     }
 
@@ -2517,6 +2589,23 @@ impl Remote for Graph {
     ) -> Result<Option<String>> {
         Ok(Messages::new(self.session())
             .set_post_followed(user_id, channel_id, root_id, followed)
+            .await?)
+    }
+
+    async fn set_thread_read(
+        &self,
+        channel_id: &str,
+        root_id: &str,
+        mark: chatsvc::ThreadReadMark,
+    ) -> Result<()> {
+        Ok(Messages::new(self.session())
+            .set_thread_read(channel_id, root_id, mark)
+            .await?)
+    }
+
+    async fn set_reply_chain_horizon(&self, channel_id: &str, horizon: &str) -> Result<()> {
+        Ok(Conversations::new(self.session())
+            .set_reply_chain_horizon(channel_id, horizon)
             .await?)
     }
 

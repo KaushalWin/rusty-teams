@@ -105,6 +105,7 @@ mod team_admin;
 mod team_tags;
 mod teams_about;
 mod teams_quote;
+mod thread_read;
 mod time_zone;
 mod translate_sync;
 mod translation;
@@ -132,8 +133,8 @@ pub use announcement::{
 pub use app_bar_sync::{BarApp, META_RAIL_ORDER, merge_rail_order};
 pub use app_commands::{CommandOrigin, CommandStep, apps_with_commands};
 pub use avatars::{
-    Avatar, GroupPicture, MAX_GROUP_PICTURE_BYTES, avatar_cutoff, chat_picture_key,
-    prepare_group_picture, team_avatar_key,
+    Avatar, GROUP_PICTURE_BACKDROP, GroupPicture, MAX_GROUP_PICTURE_BYTES, avatar_cutoff,
+    chat_picture_key, prepare_group_picture, prepare_preset_picture, team_avatar_key,
 };
 pub use bot_notes::{
     BOT_NOTES_TYPE, BotNotes, BotReaction, BotSensitivity, CITATION_LINK_PREFIX, Citation,
@@ -208,9 +209,9 @@ pub use chatsvc::{
     ChannelManageSettings, ChannelModerationChoice, ChannelModerationSettings,
     ChannelPostPermission, ChannelPrivacy, ChannelSettingsSnapshot, ChannelShare, ChatSection,
     ChatSectionSettings, CreateTeamOutcome, JoinRefusal, JoinableTeam, JoinedByCode,
-    LeaveTeamOutcome, MessagingPolicy, RecordingPolicy, SafeLinksPolicy, ShareProblem,
-    ShareRefusal, StorylinePolicy, TeamChange, TeamCreation, TeamMemberChange, TeamMemberOutcome,
-    TeamPrivacy, link_needs_check,
+    LeaveTeamOutcome, MessagingPolicy, ModeratorUpdate, RecordingPolicy, SafeLinksPolicy,
+    ShareProblem, ShareRefusal, StorylinePolicy, TeamChange, TeamCreation, TeamMemberChange,
+    TeamMemberOutcome, TeamPrivacy, link_needs_check,
 };
 pub use chatsvc::{
     DialogLength, MANAGE_WORKFLOWS_URL, WORKFLOWS_APPS, WorkflowPlace, WorkflowTemplate,
@@ -348,7 +349,7 @@ pub use table::{
     Cell, CellPlace, MergedCell, PICKER_COLUMNS, PICKER_ROWS, TABLE_MARK, Table, TableEdit,
 };
 pub use team_admin::{
-    MAX_CHANNEL_DESCRIPTION_LENGTH, MAX_CHANNEL_NAME_LENGTH, MAX_TEAM_NAME_LENGTH,
+    ChannelModerator, MAX_CHANNEL_DESCRIPTION_LENGTH, MAX_CHANNEL_NAME_LENGTH, MAX_TEAM_NAME_LENGTH,
 };
 pub use teams_about::{TeamsAbout, save_teams_about, teams_about};
 pub use teams_quote::chatsvc_kept_html;

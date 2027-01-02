@@ -14,6 +14,7 @@ use chatsvc::custom_emojis::{CustomEmojis, EmojiCreation};
 use chatsvc::followed_people::FollowedPeople;
 use chatsvc::live_share::{LiveShare, LiveSharePlace, LiveShareRequest};
 use chatsvc::message_extensions::{CommandCaller, CommandPlace};
+use chatsvc::message_report::ReportReason;
 use chatsvc::messages::{ConversationRef, EditChanges, MessageTransport, Messages};
 use chatsvc::pins::{CsaTransport, NewTab, Pins, TabTarget};
 use chatsvc::policy_case::{PolicyCase, PolicyDecision};
@@ -28,7 +29,7 @@ use chatsvc::workplace::{CheckIn, WifiNetwork, WorkplaceService};
 use chatsvc::{
     ActivityFeed, AppBarClient, ChatRequests, ChatSettingChange, ChatSettingsClient, Conversations,
     CreateTeamOutcome, HistoryShare, MissedActivityEmails, NewTeam, PinnedApp, Result,
-    ScheduledDrafts, TeamAdmin, TeamPrivacy, ThreadMembers, UserSettings,
+    ScheduledDrafts, TeamAdmin, TeamPrivacy, ThreadMembers, ThreadReadMark, UserSettings,
 };
 use chrono::{DateTime, Utc};
 use serde_json::{Value, json};
@@ -334,6 +335,21 @@ async fn messages_are_written_as_teams_does() {
     check("delete a message", &request);
     let request = sent!(quiet(), |messages| messages.undelete_message(&chat, "42"));
     check("take a deletion back", &request);
+    for (reason, name) in [
+        (ReportReason::Inappropriate, "report a message"),
+        (ReportReason::SecurityRisk, "report a message"),
+        (
+            ReportReason::NotASecurityRisk,
+            "report a wrong warning about a link",
+        ),
+    ] {
+        let recorder = Recorder::answering(json!({"version": "1700000000000"}));
+        Messages::with_transport(&recorder, "emea")
+            .report_message(&chat, "42", reason, "our own site")
+            .await
+            .unwrap();
+        check(name, &recorder.write());
+    }
     let request = sent!(quiet(), |messages| messages
         .set_emotion(&chat, "42", "like"));
     check("react", &request);
@@ -587,6 +603,30 @@ async fn group_chats_are_changed_as_teams_does() {
 }
 
 #[tokio::test]
+async fn the_replies_of_a_thread_are_marked_as_read_as_teams_does() {
+    let recorder = Recorder::default();
+    let messages = Messages::with_transport(&recorder, "emea");
+    messages
+        .set_thread_read(CHAT, "42", ThreadReadMark::Newest(1_000))
+        .await
+        .unwrap();
+    check("mark the replies of a thread as read", &recorder.only());
+    messages
+        .set_thread_read(CHAT, "42", ThreadReadMark::ClearUnread)
+        .await
+        .unwrap();
+    check("clear the unread mark of a thread", &recorder.only());
+    messages
+        .set_thread_read(CHAT, "42", ThreadReadMark::NewestAndClearUnread(1_000))
+        .await
+        .unwrap();
+    check(
+        "mark the new replies of a thread marked unread as read",
+        &recorder.only(),
+    );
+}
+
+#[tokio::test]
 async fn chats_are_marked_as_teams_does() {
     let recorder = Recorder::default();
     let chat = ConversationRef::chat(CHAT);
@@ -602,6 +642,14 @@ async fn chats_are_marked_as_teams_does() {
         .await
         .unwrap();
     check("mark a chat as unread", &recorder.only());
+    conversations
+        .set_reply_chain_horizon(CHAT, "1000;1001;42")
+        .await
+        .unwrap();
+    check(
+        "move the reply chain horizon of a channel",
+        &recorder.only(),
+    );
     conversations.set_alerts(CHAT, false).await.unwrap();
     check("mute a chat", &recorder.only());
     conversations
@@ -1452,4 +1500,88 @@ async fn channel_settings_write_uses_thread_property_json() {
         .await
         .unwrap();
     check("update channel settings", &recorder.only());
+}
+
+#[tokio::test]
+async fn channel_moderator_change_uses_thread_members_put() {
+    let recorder = Recorder::answering(json!({}));
+    let members = ThreadMembers::with_transport(&recorder, "emea");
+    members
+        .set_channel_moderators(
+            CHANNEL,
+            &[chatsvc::ModeratorUpdate {
+                user_id: PERSON.to_owned(),
+                is_moderator: true,
+            }],
+        )
+        .await
+        .unwrap();
+    check("add standard channel moderators", &recorder.only());
+
+    let recorder = Recorder::answering(json!({}));
+    let members = ThreadMembers::with_transport(&recorder, "emea");
+    members
+        .set_channel_moderators(
+            CHANNEL,
+            &[chatsvc::ModeratorUpdate {
+                user_id: PERSON.to_owned(),
+                is_moderator: false,
+            }],
+        )
+        .await
+        .unwrap();
+    check("remove standard channel moderators", &recorder.only());
+}
+
+#[tokio::test]
+async fn shared_or_private_channel_moderator_change_uses_provisioning() {
+    let middle_tier = Recorder::answering(json!({}));
+    let provisioning = Recorder::answering(json!({"results": [{"status": "Success"}]}));
+    let admin = chatsvc::TeamAdmin::with_transports(&middle_tier, &provisioning, "emea");
+    admin
+        .set_channel_moderators(
+            CHANNEL,
+            &[chatsvc::ModeratorUpdate {
+                user_id: PERSON.to_owned(),
+                is_moderator: true,
+            }],
+        )
+        .await
+        .unwrap();
+    check(
+        "update shared or private channel moderators",
+        &provisioning.only(),
+    );
+
+    let provisioning = Recorder::answering(json!({"results": [{"status": "Success"}]}));
+    let admin = chatsvc::TeamAdmin::with_transports(&middle_tier, &provisioning, "emea");
+    admin
+        .set_channel_moderators(
+            CHANNEL,
+            &[chatsvc::ModeratorUpdate {
+                user_id: PERSON.to_owned(),
+                is_moderator: false,
+            }],
+        )
+        .await
+        .unwrap();
+    check(
+        "update shared or private channel moderators",
+        &provisioning.only(),
+    );
+
+    let failing = Recorder::answering(json!({"results": [{"status": "Failed"}]}));
+    let admin = chatsvc::TeamAdmin::with_transports(&middle_tier, &failing, "emea");
+    assert!(
+        admin
+            .set_channel_moderators(
+                CHANNEL,
+                &[chatsvc::ModeratorUpdate {
+                    user_id: PERSON.to_owned(),
+                    is_moderator: true,
+                }],
+            )
+            .await
+            .is_err()
+    );
 }

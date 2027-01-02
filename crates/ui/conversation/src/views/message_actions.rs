@@ -1,7 +1,7 @@
 use std::collections::HashSet;
 use std::rc::Rc;
 
-use app_ui_kit::key_stops::key_stops_wanted;
+use app_ui_kit::key_stops::{key_stop, key_stops_wanted};
 use app_ui_kit::spoken::{SpokenControl as _, joined};
 use gpui_kit::assets::IconName;
 use gpui_kit::base::GlobalState;
@@ -90,6 +90,7 @@ pub struct MessageMenu {
     pub followed: bool,
     pub edit: Option<Action>,
     pub delete: Option<Action>,
+    pub report: Option<Action>,
     pub mark_unread: Option<Action>,
     pub refresh_card: Option<Action>,
     pub read_by: Option<ReadBy>,
@@ -144,6 +145,7 @@ pub(super) fn reaction_button(
     menu: &MessageMenu,
     glyph: &str,
     index: usize,
+    is_in_menu: bool,
     cx: &App,
 ) -> AnyElement {
     let (react, done, picked) = (menu.react.clone(), menu.done.clone(), glyph.to_owned());
@@ -152,6 +154,7 @@ pub(super) fn reaction_button(
         element_id(&format!("quick-reaction-{index}"), &menu.key),
         emoji_name(glyph),
     )
+    .when(is_in_menu, key_stop)
     .aria_toggled(has_reacted(&menu.mine, glyph).into())
     .text_size(px(17.))
     .font_family(theme::EMOJI_FONT_FAMILY)
@@ -242,6 +245,7 @@ fn picker_popover(
 pub(super) fn picker_button(menu: &MessageMenu, is_in_menu: bool, cx: &App) -> AnyElement {
     let trigger = Button::new(element_id("add-reaction", &menu.key))
         .tab_stop(is_in_menu)
+        .focus_ring(!is_in_menu)
         .accessibility_label(tr("reactions.choose_emoji"))
         .child(symbol("mood", PICKER_ICON, theme::text_soft()))
         .custom(bar_variant(cx))
@@ -310,6 +314,7 @@ pub struct MenuActions {
     followed: bool,
     edit: Option<Action>,
     delete: Option<Action>,
+    report: Option<Action>,
     mark_unread: Option<Action>,
     refresh_card: Option<Action>,
     read_by: Option<ReadBy>,
@@ -343,6 +348,7 @@ impl MenuActions {
             followed: menu.followed,
             edit: menu.edit.clone(),
             delete: menu.delete.clone(),
+            report: menu.report.clone(),
             mark_unread: menu.mark_unread.clone(),
             refresh_card: menu.refresh_card.clone(),
             read_by: menu.read_by.clone(),
@@ -583,6 +589,9 @@ impl MenuActions {
                 move |submenu, _, _| entries.iter().cloned().fold(submenu, app_action),
             );
         }
+        if let Some(report) = self.report.clone() {
+            popup = popup.item(item(tr("message_menu.report"), IconName::Flag, report));
+        }
         if let Some(delete) = self.delete.clone() {
             popup = popup
                 .separator()
@@ -715,7 +724,7 @@ pub fn message_toolbar(menu: MessageMenu, cx: &App) -> AnyElement {
         .quick
         .iter()
         .enumerate()
-        .map(|(index, glyph)| reaction_button(&menu, glyph, index, cx))
+        .map(|(index, glyph)| reaction_button(&menu, glyph, index, false, cx))
         .collect();
     children.push(picker_button(&menu, false, cx));
     children.push(
